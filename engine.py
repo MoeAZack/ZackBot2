@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 import strategies as S
+import btc_gate as BG                                       # BTC4H-GATE-01
 import prot as PROT
 import trade_audit as TA
 import paper_books as PB
@@ -6538,7 +6539,7 @@ class Engine:
                 return f'regime unknown ({e})'                 # a slot restricted to a regime does not trade blind
         sgk = sl.get('side_gate')
         if sgk:                                            # BTC4H-GATE-01: longs only above / shorts only below BTC 4h EMA200
-            if sgk not in S.SIDE_GATES: return f'unknown side gate {str(sgk)[:20]} (fail closed)'
+            if sgk not in BG.SIDE_GATES: return f'unknown side gate {str(sgk)[:20]} (fail closed)'
             try:
                 g = self.btc4h_gate_now()
             except Exception as e:
@@ -7757,7 +7758,7 @@ class Engine:
         if not len(df): raise ValueError('no closed BTC 4h candles')
         last = str(df.t.iloc[-1])
         if getattr(self, '_g4', None) is None or self._g4[0] != last:
-            r = S.btc4h_side_gate(df).iloc[-1]
+            r = BG.btc4h_side_gate(df).iloc[-1]
             self._g4 = (last, dict(long=bool(r['long']), short=bool(r['short'])))
         return self._g4[1]
 

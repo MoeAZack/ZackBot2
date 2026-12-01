@@ -71,6 +71,7 @@ def configure_logging(data=None):
 log = logging.getLogger('zackbot')
 
 import strategies as S          # noqa: E402
+import btc_gate as BG          # noqa: E402
 import prot as PROT             # noqa: E402
 import backtest as BT           # noqa: E402
 from engine import Engine, PRESETS, TOP40, CORE8, TF_SEC, MANUAL_MAX_RISK, save_json, next_reset_utc, UNVERIFIED_BT01   # noqa: E402
@@ -1590,7 +1591,7 @@ def validate_sleeve(sl, i, allow_research=False):
         if sl['when'] not in ('bull', 'bear', 'range'): raise ValueError('market filter must be any, bull, bear or range')
         out['when'] = sl['when']
     if sl.get('side_gate') not in (None, '', False):
-        if sl['side_gate'] not in S.SIDE_GATES: raise ValueError('side gate must be off or ' + ' / '.join(S.SIDE_GATES))
+        if sl['side_gate'] not in BG.SIDE_GATES: raise ValueError('side gate must be off or ' + ' / '.join(BG.SIDE_GATES))
         out['side_gate'] = sl['side_gate']
     if sl.get('trail_entry'):
         te = sl['trail_entry'] if isinstance(sl['trail_entry'], dict) else {}

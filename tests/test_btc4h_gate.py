@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_safety import mk_engine, SL                                    # noqa: E402  (no test_* names: not re-collected)
 import backtest as B
 import strategies as S
+import btc_gate as BG
 
 GATE = 'btc4h_ema200'
 
@@ -22,7 +23,7 @@ def btc4h(n=900, seed=1, drift=None):
 # ------------------------------------------------------------------ 1) the shared gate function
 def test_gate_matches_hand_computed_ema_and_uses_the_candle_that_just_closed():
     d = btc4h()
-    g = S.btc4h_side_gate(d)
+    g = BG.btc4h_side_gate(d)
     e = d.c.ewm(span=200, adjust=False).mean()
     ok = np.arange(len(d)) >= 199
     assert (g.long.values == ((d.c > e) & ok).values).all() and (g.short.values == ((d.c < e) & ok).values).all()
@@ -31,9 +32,9 @@ def test_gate_matches_hand_computed_ema_and_uses_the_candle_that_just_closed():
 
 def test_gate_has_no_lookahead():
     d = btc4h(seed=7)
-    full = S.btc4h_side_gate(d)
+    full = BG.btc4h_side_gate(d)
     for cut in (210, 450, 777):
-        assert (S.btc4h_side_gate(d.iloc[:cut]).values == full.iloc[:cut].values).all()
+        assert (BG.btc4h_side_gate(d.iloc[:cut]).values == full.iloc[:cut].values).all()
 
 
 def test_gate_on_15m_reads_only_the_last_complete_4h_candle():
@@ -43,17 +44,17 @@ def test_gate_on_15m_reads_only_the_last_complete_4h_candle():
         for k in range(16):
             rows.append(dict(t=r.t + pd.Timedelta(minutes=15 * k), o=r.c, h=r.c, l=r.c, c=r.c if k == 15 else r.o, v=1.0))
     d15 = pd.DataFrame(rows)
-    g4, g15 = S.btc4h_side_gate(d4), S.btc4h_side_gate(d15)
+    g4, g15 = BG.btc4h_side_gate(d4), BG.btc4h_side_gate(d15)
     for j in (220, 300, 399):                                             # last 15m bar of 4h candle j -> 4h row j
         assert tuple(g15.iloc[16 * j + 15]) == tuple(g4.iloc[j])
         assert tuple(g15.iloc[16 * j + 7]) == tuple(g4.iloc[j - 1])       # mid-candle: still the previous closed 4h
     short = d15.iloc[:-5]                                                 # the last 4h bucket is incomplete -> not used
-    assert tuple(S.btc4h_side_gate(short).iloc[-1]) == tuple(g4.iloc[-2])
+    assert tuple(BG.btc4h_side_gate(short).iloc[-1]) == tuple(g4.iloc[-2])
 
 
 def test_close_equal_to_ema_is_neither_side():
     d = btc4h(n=300, drift=np.zeros(300)); d[['o', 'h', 'l', 'c']] = 100.0     # flat: close == EMA exactly
-    assert not S.btc4h_side_gate(d).any().any()
+    assert not BG.btc4h_side_gate(d).any().any()
 
 
 def test_gapped_4h_bucket_is_not_counted_as_closed():
@@ -63,18 +64,18 @@ def test_gapped_4h_bucket_is_not_counted_as_closed():
     j = 290
     gap = d15.drop(index=16 * j + 3).reset_index(drop=True)              # one 15m candle missing inside 4h bucket j
     gap.loc[16 * j + 14, 'c'] = 0.01                                     # its close would flip the gate if counted
-    want = S.btc4h_side_gate(d4.drop(index=j).reset_index(drop=True)).iloc[j - 1]   # bucket j skipped entirely
-    got = S.btc4h_side_gate(gap).iloc[16 * j + 14]                        # last 15m row of bucket j (one row shifted)
+    want = BG.btc4h_side_gate(d4.drop(index=j).reset_index(drop=True)).iloc[j - 1]   # bucket j skipped entirely
+    got = BG.btc4h_side_gate(gap).iloc[16 * j + 14]                        # last 15m row of bucket j (one row shifted)
     assert tuple(got) == tuple(want) and want['long']
-    full = S.btc4h_side_gate(d15).iloc[16 * j + 15]
-    assert tuple(full) == tuple(S.btc4h_side_gate(d4).iloc[j])
+    full = BG.btc4h_side_gate(d15).iloc[16 * j + 15]
+    assert tuple(full) == tuple(BG.btc4h_side_gate(d4).iloc[j])
 
 
 def test_gate_edge_inputs():
-    assert len(S.btc4h_side_gate(btc4h().iloc[:0])) == 0
-    assert not S.btc4h_side_gate(btc4h(n=150)).any().any()               # < 200 closed 4h candles: both sides off
+    assert len(BG.btc4h_side_gate(btc4h().iloc[:0])) == 0
+    assert not BG.btc4h_side_gate(btc4h(n=150)).any().any()               # < 200 closed 4h candles: both sides off
     d = btc4h(n=300); d['t'] = pd.date_range('2025-01-01', periods=300, freq='1D')
-    with pytest.raises(ValueError, match='4h or finer'): S.btc4h_side_gate(d)
+    with pytest.raises(ValueError, match='4h or finer'): BG.btc4h_side_gate(d)
 
 
 # ------------------------------------------------------------------ 2) live engine entry gate
@@ -134,7 +135,7 @@ def book_with_signals(seed=5, n=900):
     r = np.random.default_rng(seed)
     le = r.random(len(d)) < .03; se = ~le & (r.random(len(d)) < .03); z = np.zeros(len(d), bool)
     bk._sig[('ema_mom', 'XUSDT', 'None')] = dict(le=le, se=se, lx=z.copy(), sx=z.copy())
-    g = S.btc4h_side_gate(d)
+    g = BG.btc4h_side_gate(d)
     bk._sig[('ema_mom', 'XUSDT', str({'_tag': 'm'}))] = dict(le=le & g.long.values, se=se & g.short.values, lx=z.copy(), sx=z.copy())
     return bk
 
@@ -153,7 +154,7 @@ def test_backtest_side_gate_equals_masking_the_signals(seed):
     cols = ['sym', 'side', 'i_in', 'i_out', 'pnl']
     assert len(gated) and not gated[cols].reset_index(drop=True).equals(raw[cols].reset_index(drop=True))   # the gate bites
     assert gated[cols].reset_index(drop=True).equals(masked[cols].reset_index(drop=True)) and cg.equals(cm)
-    g = S.btc4h_side_gate(bk.d['BTCUSDT'])
+    g = BG.btc4h_side_gate(bk.d['BTCUSDT'])
     for _, t in gated.iterrows():                                         # every entry was on the allowed side
         sig_i = int(t.i_in) - 1 if int(t.i_in) > 0 else 0
         assert (g.long.values if t.side == 1 else g.short.values)[sig_i] or (g.long.values if t.side == 1 else g.short.values)[int(t.i_in)]
@@ -161,14 +162,14 @@ def test_backtest_side_gate_equals_masking_the_signals(seed):
 
 def test_backtest_trailing_entry_is_regated_when_it_fires(monkeypatch):
     bk = book_with_signals(5)
-    real = S.btc4h_side_gate
+    real = BG.btc4h_side_gate
     def flip(d, n=200):                                                   # gate open on signal bars, shut on every later bar
         g = real(d, n); g.loc[:, 'long'] = False; g.loc[:, 'short'] = False
         sig = bk._sig[('ema_mom', 'XUSDT', 'None')]
         g.loc[sig['le'], 'long'] = True; g.loc[sig['se'], 'short'] = True
         g.loc[np.roll(sig['le'] | sig['se'], 1), ['long', 'short']] = False
         return g
-    monkeypatch.setattr(S, 'btc4h_side_gate', flip)
+    monkeypatch.setattr(BG, 'btc4h_side_gate', flip)
     g = flip(bk.d['BTCUSDT'])
     ok = lambda t: bool((g.long.values if t.side == 1 else g.short.values)[int(t.i_in) - 1])   # last closed candle at the fire
     te = {'trail_entry': {'dev_atr': 1.0, 'max_bars': 8}}
