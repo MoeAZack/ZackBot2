@@ -2,6 +2,9 @@
 # Default pull_request types (opened/synchronize/reopened) into master run it; it has no job-level condition, so it is never
 # skipped. Labels do not re-run it. The final full gate runs only when Codex adds the `full-ready` label (verify.yml, on the
 # exact PR head); master pushes run "push fast" (verify-push.yml).
+# CI-QUOTA-01: a PR whose merge commit differs from its base only in plain documents under docs, on a base where the push
+# check passed, records the heavy steps REUSED (verify_ci.py pr-plan / pr-reused; static + manifest still run). The job
+# itself always runs and always publishes "verify fast"; anything else - or any doubt - runs the full fast gate.
 name: verify-fast
 
 on:
@@ -10,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: verify-fast-${{ github.ref }}
@@ -64,9 +68,19 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.14'
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python verify_ci.py pr-plan --base "$ZB_GOLDEN_BASE" --head "$GITHUB_SHA"
       - name: Install pinned dependencies
         run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      - name: verify fast (reused - docs-only change)
+        if: steps.plan.outputs.reuse == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python verify_ci.py pr-reused --base "$ZB_GOLDEN_BASE" --head "$GITHUB_SHA" --out verify_out
       - name: verify fast
+        if: steps.plan.outputs.reuse != 'true'
         run: python verify.py fast --out verify_out
       - name: Upload summary
         if: always()

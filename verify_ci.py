@@ -10,6 +10,10 @@
     python verify_ci.py plan --before SHA --head SHA                push workflow (master) only: docs-only reuse decision
     python verify_ci.py reused --before SHA --head SHA --out DIR    push workflow (master) only: re-proves reuse, runs the
                                                                     cheap static checks, records heavy steps SKIPPED (reused)
+    python verify_ci.py pr-plan --base SHA --head SHA               PR "verify fast" only: docs-only reuse decision against
+                                                                    the base commit's successful push check
+    python verify_ci.py pr-reused --base SHA --head SHA --out DIR   PR "verify fast" only: re-proves reuse, runs the cheap
+                                                                    static checks, records heavy steps SKIPPED (reused)
 
 Workflows (round 2, Codex review on 99a276e + owner speed decision):
   - verify-fast.yml  (pull_request into master): the ONLY producer of the required "verify fast" - one run per PR commit.
@@ -27,6 +31,11 @@ Workflows (round 2, Codex review on 99a276e + owner speed decision):
       - every changed file is a document under docs/ (no code/config extension; nothing executed reads docs/);
       - a successful run of the SAME push workflow, from a push event, on exactly `before`.
     Any error or unknown answer means "no reuse". The summary records the run it reused.
+  - verify-fast.yml (CI-QUOTA-01, owner request): the job "verify fast" ALWAYS runs and publishes its name. Its heavy
+    steps are recorded REUSED (static + manifest checks still run) only when the checked-out PR merge commit's first
+    parent is the event's base, the base -> merge tree diff is non-empty and only plain documents under docs/, and the
+    push workflow passed on exactly that base (decide_pr). Anything else - or any doubt - runs `verify.py fast`.
+    `verify full` (verify.yml) is never reused.
 No required job has a job-level condition that can skip it; the full aggregator uses `if: always()` so that a failed or
 cancelled slice FAILS "verify full" instead of skipping it.
 """
@@ -205,6 +214,62 @@ def decide(event, before, head, lookup=prior_push_success):
                 prior=prior, files=files)
 
 
+# ---------------------------------------------------------------- PR workflow: docs-only reuse of the base's push check
+# The required "verify fast" job always runs and always publishes its name; only its heavy steps can be recorded REUSED.
+# What is compared is the TESTED tree (the PR merge commit GitHub checks out) against the base commit whose push check
+# passed - not the PR's own diff - so whatever the branch history, the reused proof covers every byte outside docs/.
+REGULAR_MODES = ('100644', '000000')            # a plain non-executable file, or absent on one side (added/deleted)
+
+
+def commit_parents(sha):
+    """The parent SHAs recorded in the commit object itself (works in a shallow checkout), or None."""
+    if not SHA_RX.fullmatch(sha or ''): return None
+    rc, out, _ = V.run(['git', 'cat-file', 'commit', sha], 60)
+    if rc != 0: return None
+    head = out.split('\n\n', 1)[0].splitlines()
+    return [l[len('parent '):] for l in head if l.startswith('parent ')]
+
+
+def tree_diff(base, head):
+    """[(old_mode, new_mode, status, path)] from base to head (paths unquoted, no rename pairing), or None on any git error."""
+    rc, out, _ = V.run(['git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', base, head], 120)
+    if rc != 0: return None
+    tok, rows = out.split('\0'), []
+    if tok and tok[-1] == '': tok.pop()
+    if len(tok) % 2: return None
+    for meta, path in zip(tok[0::2], tok[1::2]):
+        f = meta.lstrip(':').split(' ')
+        if len(f) != 5: return None
+        rows.append((f[0], f[1], f[4], path))
+    return rows
+
+
+def decide_pr(event, base, head, lookup=prior_push_success, checked_out=None):
+    """PR "verify fast": dict(reuse=bool, why=str, ...). Reuse only when ALL hold, else the full fast gate runs:
+      - pull_request event; base and head are full SHAs; head is the checked-out commit;
+      - head is GitHub's merge commit whose FIRST parent is exactly the PR event's base (a master commit);
+      - the base -> head tree diff is non-empty and every entry is a plain (100644) document under docs/ (docs_only);
+      - the push workflow passed on exactly that base (prior_push_success, same rule as the push reuse)."""
+    if event != 'pull_request': return dict(reuse=False, why=f'event {event}: PR reuse exists only for pull_request')
+    if not (SHA_RX.fullmatch(base or '') and SHA_RX.fullmatch(head or '')) or base == ZERO:
+        return dict(reuse=False, why='base or head is not a full SHA')
+    actual = checked_out if checked_out is not None else V.git_info().get('commit')
+    if actual != head: return dict(reuse=False, why=f'checked-out commit {str(actual)[:12]} is not {head[:12]}')
+    parents = commit_parents(head)
+    if not parents or len(parents) != 2 or parents[0] != base:
+        return dict(reuse=False, why=f'{head[:12]} is not a merge commit on top of base {base[:12]} (parents {parents})')
+    rows = tree_diff(base, head)
+    if rows is None: return dict(reuse=False, why=f'git could not diff {base[:12]} -> {head[:12]}')
+    files = [r[3] for r in rows]
+    if not docs_only(files): return dict(reuse=False, why='empty change, or code or config changed', files=files[:20])
+    odd = [r[3] for r in rows if r[0] not in REGULAR_MODES or r[1] not in REGULAR_MODES]
+    if odd: return dict(reuse=False, why='a symlink, submodule or executable changed', files=odd[:20])
+    prior = lookup(base)
+    if not prior: return dict(reuse=False, why=f'no successful push run of {PUSH_WORKFLOW} on base {base[:12]}', files=files)
+    return dict(reuse=True, why=f'docs-only change on top of base {base[:12]}, where the push check passed', reused_from=base,
+                prior=prior, files=files)
+
+
 def _gh_output(**kv):
     p = os.environ.get('GITHUB_OUTPUT')
     if p:
@@ -219,10 +284,32 @@ def cmd_plan(a):
     return 0
 
 
+def _safe(fn, *args):
+    """A decision that raised is a 'no' (fail-closed: the full fast gate runs)."""
+    try: return fn(*args)
+    except Exception as e: return dict(reuse=False, why=f'reuse decision failed ({type(e).__name__}: {e})')
+
+
+def cmd_pr_plan(a):
+    d = _safe(decide_pr, os.environ.get('GITHUB_EVENT_NAME', ''), a.base, a.head)
+    print(f"plan verify fast: {'REUSE' if d['reuse'] else 'run'} - {d['why']}", flush=True)
+    _gh_output(reuse=str(d['reuse']).lower())
+    return 0
+
+
+def cmd_pr_reused(a):
+    """Re-decides independently (does not trust the plan step), then runs static + manifest and records the reuse."""
+    rep = _report('fast', a.out)
+    return _record_reuse(rep, _safe(decide_pr, os.environ.get('GITHUB_EVENT_NAME', ''), a.base, a.head))
+
+
 def cmd_reused(a):
     """Re-decides independently (does not trust the plan step), then runs static + manifest and records the reuse."""
     rep = _report('push-fast', a.out)
-    d = decide(os.environ.get('GITHUB_EVENT_NAME', ''), a.before, a.head)
+    return _record_reuse(rep, decide(os.environ.get('GITHUB_EVENT_NAME', ''), a.before, a.head))
+
+
+def _record_reuse(rep, d):
     rep.data['reuse'] = d
     V.static_checks(rep)
     V.manifest_check(rep)
@@ -242,12 +329,16 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument('--before', default=''); p.add_argument('--head', default='')
         if name == 'reused': p.add_argument('--out', required=True)
+    for name in ('pr-plan', 'pr-reused'):
+        p = sub.add_parser(name)
+        p.add_argument('--base', default=''); p.add_argument('--head', default='')
+        if name == 'pr-reused': p.add_argument('--out', required=True)
     p = sub.add_parser('part'); p.add_argument('name', choices=list(PARTS)); p.add_argument('--out', required=True)
     p = sub.add_parser('merge'); p.add_argument('--parts', required=True); p.add_argument('--out', required=True)
     p.add_argument('--expected-sha', default=None)
     p = sub.add_parser('guard'); p.add_argument('--expected', required=True)
     a = ap.parse_args(argv)
-    return dict(plan=cmd_plan, reused=cmd_reused, part=cmd_part, merge=cmd_merge, guard=cmd_guard)[a.cmd](a)
+    return dict(plan=cmd_plan, reused=cmd_reused, **{'pr-plan': cmd_pr_plan, 'pr-reused': cmd_pr_reused}, part=cmd_part, merge=cmd_merge, guard=cmd_guard)[a.cmd](a)
 
 
 if __name__ == '__main__':
