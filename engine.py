@@ -7102,7 +7102,7 @@ class Engine:
     # Evidence never feeds trading: self.history keeps its 3000-row trading window untouched; the open cohort's closed rows
     # live in their own append-only cohort_rows.jsonl (self.cohort_rows), which only the ledger and the pack read.
     COHORT_CODE = ('engine.py', 'strategies.py', 'paper_books.py', 'book_ledger.py', 'backtest.py',
-                   'candidate_activation.py')
+                   'candidate_activation.py', 'btc_gate.py')        # BTC4H-GATE-01: the gate decides entry eligibility
     COHORT_VOLATILE = ('CAP_ADJ', 'CAP_CYCLES', 'CAP_SINCE')
     BOUNDARY_BUSY = ('lots', 'pending_entries', 'resting_entries', 'unconfirmed_entries', 'grids')
 
@@ -7756,6 +7756,9 @@ class Engine:
         (shared with the backtest). Cached per closed candle."""
         df = self.candles('BTCUSDT', '4h')
         if not len(df): raise ValueError('no closed BTC 4h candles')
+        want = pd.Timestamp((math.floor(time.time() / 14400) - 1) * 14400, unit='s')   # open of the last CLOSED 4h candle
+        if pd.Timestamp(df.t.iloc[-1]) != want:                # stale or ahead: never decide (or cache) on the wrong candle
+            raise ValueError(f'BTC 4h candles not current (last {df.t.iloc[-1]}, expected {want})')
         last = str(df.t.iloc[-1])
         if getattr(self, '_g4', None) is None or self._g4[0] != last:
             r = BG.btc4h_side_gate(df).iloc[-1]

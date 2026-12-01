@@ -44,6 +44,7 @@ class Book:
                 inside = pd.to_datetime(d.t); inside = inside[(inside >= lo) & (inside <= hi)]
                 if len(inside) != len(common): self.gaps[s_] = int(len(inside) - len(common))
         self.syms = list(clean)
+        self.btc_raw = clean.get('BTCUSDT')            # BTC4H-GATE-01: BTC's own history, before the cross-coin intersection
         self.d = {s_: S.indicators(d[pd.to_datetime(d.t).isin(common)].reset_index(drop=True)) for s_, d in clean.items()}
         self.t = self.d[self.syms[0]].t
         btc = 'BTCUSDT' if 'BTCUSDT' in self.d else self.syms[0]
@@ -141,7 +142,7 @@ def path_points(o, h, l, c, side, worst=False):
 
 def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=None, warmup=220, fund_per_bar=None, pessimistic='path',
         entry_order='market', fee_maker=None, maker_fallback=True, pump_guard=None, risk_rules=None, governor=None,
-        maint_margin=0.005, btc1h=None, exchange_rules=None, fill_log=None):
+        maint_margin=0.005, btc1h=None, exchange_rules=None, fill_log=None, btc4h=None):
     """pessimistic: how a stop tightened during a candle (breakeven / trailing / runner) is checked against that same candle.
     'path' (default): the declared price path (path_points: candle colour, doji = worst case for the side); 'worst': the
     worst-case path (favourable extreme first, adverse last) on every candle; False: never (old v2).
@@ -155,6 +156,8 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
       governor    {'rules': [{'if': 'growth_gte'|'dd_gte', 'value': pct, 'then': {'risk_mult': m}, 'until': 'new_high'|'reset'|None}]}
       maint_margin cross-margin liquidation check per bar (0 = off)
       btc1h       optional BTC 1h candles (t,c) for the 'BTC moved X% in the last hour' rules on a 4h book
+      btc4h       optional BTC candles (t,c; 4h or finer) for the side_gate EMA - pass a longer history than the book so the
+                  4h EMA200 is warm from the first bar; default: the book's own BTC candles before the cross-coin intersection
       exchange_rules BT02 execution feasibility: a snapshot (feasibility / exchange_rules.py) or {symbol: rule}. Entries and
                   adds (DCA safety orders, pyramid adds) are floored to the symbol's step and skipped - never rounded up - when
                   below minQty / minNotional (feasibility.size_check, the engine's own check). None (default) = the legacy
@@ -206,8 +209,13 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
     RG = {k: RG[k].values for k in ('bull', 'bear', 'range')} if RG is not None else None
     bad_sg = {x['cfg'].get('side_gate') for x in SL} - {None, *BG.SIDE_GATES}
     if bad_sg: raise ValueError(f'unknown side_gate {sorted(map(str, bad_sg))}')
-    G4 = BG.btc4h_side_gate(book.d[btc]) if any(x['cfg'].get('side_gate') for x in SL) else None   # BTC4H-GATE-01
-    G4 = {1: G4['long'].values, -1: G4['short'].values} if G4 is not None else None
+    G4 = None
+    if any(x['cfg'].get('side_gate') for x in SL):       # BTC4H-GATE-01: from BTC's own history, then on the book clock
+        src = btc4h if btc4h is not None else getattr(book, 'btc_raw', None)
+        if 'BTCUSDT' not in book.d or src is None or not len(src):
+            raise ValueError('side_gate needs BTCUSDT candles (never another coin as a proxy)')
+        G4 = BG.align(BG.gate_table(src), book.t, pd.Timedelta(seconds=bar_sec))
+        G4 = {1: G4['long'].values, -1: G4['short'].values}
     corr_w = max(20, int(round(30 * 86400 / bar_sec)))
     G = _gov_rules(governor)
     gmult, peak_mtm = 1.0, start

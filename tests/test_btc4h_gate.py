@@ -7,6 +7,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_safety import mk_engine, SL                                    # noqa: E402  (no test_* names: not re-collected)
 import backtest as B
+import engine as E
+import run_pack as RP
 import strategies as S
 import btc_gate as BG
 
@@ -110,21 +112,43 @@ def test_engine_short_side_uses_the_short_flag():
     assert e.entry_block(dict(SL, side_gate=GATE), 'BTCUSDT', 'SHORT') is None
 
 
-def test_engine_gate_now_reads_last_closed_candle_and_caches():
+def clock_after(monkeypatch, d, extra_s=1):
+    """Engine wall clock: just after the close of d's last 4h candle (so it IS the last closed candle)."""
+    now = (pd.Timestamp(d.t.iloc[-1]) + pd.Timedelta(hours=4)).timestamp() + extra_s
+    monkeypatch.setattr(E.time, 'time', lambda: now)
+
+
+def test_engine_gate_now_reads_last_closed_candle_and_caches(monkeypatch):
     e, _ = mk_engine()
     d = btc4h(n=600, drift=np.full(600, .002))                            # steady uptrend: long on ...
     d.loc[len(d) - 1, ['o', 'h', 'l', 'c']] = 1.0                         # ... until the LAST closed candle crashes
     n = []
     e.candles = lambda s, tf: (n.append((s, tf)), d)[1]
+    clock_after(monkeypatch, d)
     assert e.btc4h_gate_now() == dict(long=False, short=True)              # reads the last closed candle, not the one before
     assert n == [('BTCUSDT', '4h')]
     assert e.btc4h_gate_now() is e.btc4h_gate_now()                       # same closed candle -> cached dict
     d2 = btc4h(n=601, drift=np.full(601, .002))                           # a new 4h candle closes (recovered) -> recomputed
     e.candles = lambda s, tf: d2
+    clock_after(monkeypatch, d2)
     assert e.btc4h_gate_now() == dict(long=True, short=False)
     e.candles = lambda s, tf: d2.iloc[:0]
     e._g4 = None
     with pytest.raises(ValueError): e.btc4h_gate_now()
+
+
+def test_engine_gate_refuses_stale_btc_candles_and_does_not_cache_them(monkeypatch):
+    e, _ = mk_engine()
+    d = btc4h(n=600, drift=np.full(600, .002))                            # uptrend: long would be open
+    e.candles = lambda s, tf: d
+    clock_after(monkeypatch, d, extra_s=3 * 14400 + 5)                    # wall clock 3 closed candles past the data
+    with pytest.raises(ValueError, match='not current'): e.btc4h_gate_now()
+    assert e._g4 is None                                                  # nothing cached from the stale frame
+    assert e.entry_block(dict(SL, side_gate=GATE), 'BTCUSDT', 'LONG').startswith('BTC 4h gate unknown (BTC 4h candles not current')
+    clock_after(monkeypatch, d.iloc[:-1])                                 # data AHEAD of the clock: refused as well
+    with pytest.raises(ValueError, match='not current'): e.btc4h_gate_now()
+    clock_after(monkeypatch, d)
+    assert e.btc4h_gate_now() == dict(long=True, short=False)
 
 
 # ------------------------------------------------------------------ 3) backtest parity with signal masking
@@ -162,21 +186,91 @@ def test_backtest_side_gate_equals_masking_the_signals(seed):
 
 def test_backtest_trailing_entry_is_regated_when_it_fires(monkeypatch):
     bk = book_with_signals(5)
-    real = BG.btc4h_side_gate
-    def flip(d, n=200):                                                   # gate open on signal bars, shut on every later bar
-        g = real(d, n); g.loc[:, 'long'] = False; g.loc[:, 'short'] = False
+    real = BG.align
+    def flip(table, t, step):                                             # gate open on signal bars, shut on every later bar
+        g = real(table, t, step); g.loc[:, 'long'] = False; g.loc[:, 'short'] = False
         sig = bk._sig[('ema_mom', 'XUSDT', 'None')]
         g.loc[sig['le'], 'long'] = True; g.loc[sig['se'], 'short'] = True
         g.loc[np.roll(sig['le'] | sig['se'], 1), ['long', 'short']] = False
         return g
-    monkeypatch.setattr(BG, 'btc4h_side_gate', flip)
-    g = flip(bk.d['BTCUSDT'])
+    monkeypatch.setattr(BG, 'align', flip)
+    g = flip(BG.gate_table(bk.btc_raw), bk.t, pd.Timedelta(hours=4))
     ok = lambda t: bool((g.long.values if t.side == 1 else g.short.values)[int(t.i_in) - 1])   # last closed candle at the fire
     te = {'trail_entry': {'dev_atr': 1.0, 'max_bars': 8}}
     ungated, _ = run(bk, **te)
     gated, _ = run(bk, side_gate=GATE, **te)
     assert any(not ok(t) for _, t in ungated.iterrows())                  # some fires land after the gate shut ...
     assert len(gated) and all(ok(t) for _, t in gated.iterrows())         # ... and the gated run never takes them
+
+
+def test_invalid_closes_never_count_towards_warmup():
+    d = btc4h(n=260, drift=np.full(260, .002))                            # uptrend: long from candle 199 when all valid
+    assert BG.btc4h_side_gate(d).long.iloc[199]
+    for bad in (np.nan, np.inf, 0.0, -5.0):
+        x = d.copy(); x.loc[50, 'c'] = bad
+        g = BG.btc4h_side_gate(x)
+        assert not g.iloc[:200].any().any() and g.long.iloc[200]           # 200 VALID closes first needed at row 200
+        assert not g.iloc[50:52].any().any()
+    x = d.copy(); x['c'] = x['c'].astype(object); x.loc[60, 'c'] = 'oops'   # non-numeric -> invalid, never an error
+    assert not BG.btc4h_side_gate(x).iloc[:200].any().any()
+
+
+def test_backtest_requires_real_btc_for_a_gated_run():
+    d = btc4h(n=400, seed=2)
+    bk = B.Book({'ETHUSDT': d.copy(), 'XUSDT': d.copy()})                  # no BTC: the first coin must NOT stand in
+    z = np.zeros(len(d), bool); le = z.copy(); le[300] = True
+    bk._sig[('ema_mom', 'XUSDT', 'None')] = dict(le=le, se=z.copy(), lx=z.copy(), sx=z.copy())
+    with pytest.raises(ValueError, match='BTCUSDT'): run(bk, side_gate=GATE)
+    assert len(run(bk)[0]) == 1                                           # ungated runs keep working without BTC
+    sl = [dict(key='ema_mom', share=1.0, risk=.01, max_pos=1, symbols=['XUSDT'], sides='both', mgmt={}, side_gate=GATE)]
+    with pytest.raises(ValueError, match='BTCUSDT'):                      # an outside series cannot vouch for a BTC-less book
+        B.run(bk, sl, start=1000, warmup=30, fund_per_bar=0, btc4h=d)
+    bk2 = B.Book({'BTCUSDT': d.copy(), 'XUSDT': d.copy()})
+    bk2._sig[('ema_mom', 'XUSDT', 'None')] = bk._sig[('ema_mom', 'XUSDT', 'None')]
+    with pytest.raises(ValueError, match='BTCUSDT'):                      # an empty BTC history is no history
+        B.run(bk2, sl, start=1000, warmup=30, fund_per_bar=0, btc4h=d.iloc[:0])
+
+
+def test_altcoin_gap_never_changes_a_btc_decision():
+    d = btc4h(n=700, seed=9)
+    x = d.copy(); x[['o', 'h', 'l', 'c']] *= 0.5
+    x = x.drop(index=[100, 101]).reset_index(drop=True)                   # XUSDT misses two candles (inside warmup)
+    bk = B.Book({'BTCUSDT': d, 'XUSDT': x})
+    assert len(bk.t) == len(d) - 2 and bk.gaps
+    want = BG.btc4h_side_gate(d).set_index(d.t).loc[pd.to_datetime(bk.t).values]     # BTC-only history, then aligned
+    got = BG.align(BG.gate_table(bk.btc_raw), bk.t, pd.Timedelta(hours=4))
+    assert (got.values == want.values).all()
+    naive = BG.btc4h_side_gate(bk.d['BTCUSDT'])                           # the old way: EMA over the intersected book
+    assert not (naive.values == want.values).all()                       # differs -> the old way was wrong
+    r = np.random.default_rng(9); n = len(bk.t)
+    le = r.random(n) < .03; se = ~le & (r.random(n) < .03); z = np.zeros(n, bool)
+    bk._sig[('ema_mom', 'XUSDT', 'None')] = dict(le=le, se=se, lx=z.copy(), sx=z.copy())
+    bk._sig[('ema_mom', 'XUSDT', str({'_tag': 'm'}))] = dict(le=le & want.long.values, se=se & want.short.values, lx=z.copy(), sx=z.copy())
+    a, ca = run(bk, side_gate=GATE); m, cm = run(bk, params={'_tag': 'm'})
+    cols = ['sym', 'side', 'i_in', 'i_out', 'pnl']
+    assert len(a) and a[cols].reset_index(drop=True).equals(m[cols].reset_index(drop=True)) and ca.equals(cm)
+
+
+def test_longer_btc_history_warms_the_gate_from_the_first_bar():
+    full = btc4h(n=900, drift=np.full(900, .002))
+    bk = B.Book({'BTCUSDT': full.iloc[600:].reset_index(drop=True), 'XUSDT': full.iloc[600:].reset_index(drop=True)})
+    z = np.zeros(300, bool); le = z.copy(); le[40] = True                 # signal at book bar 40 (< 200 bars of book history)
+    bk._sig[('ema_mom', 'XUSDT', 'None')] = dict(le=le, se=z.copy(), lx=z.copy(), sx=z.copy())
+    assert len(run(bk, side_gate=GATE)[0]) == 0                           # book-only history: gate still warming up
+    sl = [dict(key='ema_mom', share=1.0, risk=.01, max_pos=1, symbols=['XUSDT'], sides='both', mgmt={}, side_gate=GATE)]
+    tr, _ = B.run(bk, sl, start=1000, warmup=30, fund_per_bar=0, btc4h=full)
+    assert len(tr) == 1                                                   # independent longer history: warm, long open
+
+
+def test_btc_gate_source_is_part_of_the_cohort_code_identity(tmp_path):
+    assert 'btc_gate.py' in E.Engine.COHORT_CODE
+    here = os.path.dirname(os.path.abspath(E.__file__))
+    for f in E.Engine.COHORT_CODE:
+        with open(os.path.join(here, f), 'rb') as a, open(tmp_path / f, 'wb') as b: b.write(a.read())
+    paths = [str(tmp_path / f) for f in E.Engine.COHORT_CODE]
+    before = RP.code_sha(paths)
+    with open(tmp_path / 'btc_gate.py', 'ab') as f: f.write(b'\n# changed\n')
+    assert RP.code_sha(paths) != before
 
 
 def test_backtest_rejects_unknown_side_gate():
