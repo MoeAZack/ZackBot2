@@ -432,7 +432,7 @@ def _pr_repo(tmp_path):
         return subprocess.run(['git', '-C', d] + list(a), capture_output=True, text=True, check=True, input=inp,
                               encoding='utf-8').stdout.strip()
     g('init', '-q', '-b', 'master'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't')
-    g('config', 'core.symlinks', 'true'); g('config', 'core.autocrlf', 'false')
+    g('config', 'core.autocrlf', 'false')   # Windows-safe: no symlink rights, no POSIX exec bits, no reserved filename chars
     def w(rel, txt, mode=None):
         p = os.path.join(d, *rel.split('/')); os.makedirs(os.path.dirname(p), exist_ok=True)
         open(p, 'w', encoding='utf-8', newline='\n').write(txt)
@@ -446,22 +446,22 @@ def _pr_repo(tmp_path):
         g('merge', '-q', '--no-ff', '--no-edit', case)                     # what refs/pull/N/merge is: base first
         out[case] = (base, g('rev-parse', 'HEAD'))
         g('checkout', '-q', 'master')
-    def sym():
-        os.symlink('../engine.py', os.path.join(d, 'docs', 'link.md'))
-    def gitlink():
-        g('update-index', '--add', '--cacheinfo', f'160000,{base},docs/sub')
+    def entry(mode, rel, data=None):
+        """Special git modes are built in the INDEX (never checked out), so the fixture runs the same on Windows."""
+        sha = base if data is None else g('hash-object', '-w', '--stdin', inp=data)
+        g('update-index', '--add', '--cacheinfo', f'{mode},{sha},{rel}')
     pr('docs', lambda: w('docs/s.md', 'b\n'))
     pr('docs_new', lambda: w('docs/ci/notes.md', 'n\n'))
     pr('docs_delete', lambda: os.remove(os.path.join(d, 'docs', 't.md')))
-    pr('docs_unicode', lambda: w('docs/\u00fcber "q".md', 'u\n'))
+    pr('docs_unicode', lambda: w('docs/\u00fcber notes \u00e9t\u00e9.md', 'u\n'))
     pr('code', lambda: (w('docs/s.md', 'b\n'), w('engine.py', 'x=2\n')))
     pr('py_under_docs', lambda: w('docs/helper.py', 'import os\n'))
     pr('py_renamed_into_docs', lambda: g('mv', 'engine.py', 'docs/engine.md'))
     pr('renamed_out_of_docs', lambda: g('mv', 'docs/s.md', 'notes.md'))
     pr('readme', lambda: w('README.md', 'changed\n'))
-    pr('symlink', sym)
-    pr('executable', lambda: (w('docs/run.md', '#!/bin/sh\n'), os.chmod(os.path.join(d, 'docs', 'run.md'), 0o755)))
-    pr('gitlink', lambda: None, staged=gitlink)
+    pr('symlink', lambda: None, staged=lambda: entry('120000', 'docs/link.md', '../engine.py'))
+    pr('executable', lambda: None, staged=lambda: entry('100755', 'docs/run.md', '#!/bin/sh\n'))
+    pr('gitlink', lambda: None, staged=lambda: entry('160000', 'docs/sub'))
     pr('empty', lambda: None)
     g('checkout', '-q', '-b', 'linear', base); w('docs/s.md', 'z\n'); g('commit', '-qam', 'linear')
     out['not_a_merge'] = (base, g('rev-parse', 'HEAD')); g('checkout', '-q', 'master')
@@ -556,9 +556,13 @@ def test_pr_reused_rechecks_and_labels_every_skipped_step(monkeypatch, tmp_path)
     monkeypatch.setattr(V, 'dependency_versions', lambda: {})
     monkeypatch.setenv('GITHUB_EVENT_NAME', 'pull_request')
     yes = dict(reuse=True, why='docs', reused_from=A, prior=dict(run_id=5, url='https://run/5'), files=['docs/s.md'])
-    got = []
+    got, ran = [], []
+    def fake_pytest(rep, name, args, timeout):
+        ran.append((name, tuple(args))); rep.step(name, True)
+    monkeypatch.setattr(V, 'pytest_step', fake_pytest)
     monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: got.append(a) or yes)
     assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'y')]) == 0
+    assert ran == [('tests (PR-base dependent, always run)', C.PR_BASE_TESTS)]          # base-dependent tests really run
     assert got == [('pull_request', A, B)]
     s = json.load(open(tmp_path / 'y' / 'latest_fast.json', encoding='utf-8'))
     assert s['level'] == 'fast' and s['reuse']['reused_from'] == A
@@ -568,9 +572,27 @@ def test_pr_reused_rechecks_and_labels_every_skipped_step(monkeypatch, tmp_path)
     assert any(x['name'].startswith('static:') and x['status'] == 'passed' for x in s['steps'])
     monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: dict(reuse=False, why='code or config changed'))
     assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'n')]) == 1
+    def fail_pytest(rep, name, args, timeout): rep.step(name, False, why='1 failed')
+    monkeypatch.setattr(V, 'pytest_step', fail_pytest)                                # a failing base test fails the reuse
+    monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: yes)
+    assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'f')]) == 1
     def boom(*a, **k): raise RuntimeError('unexpected')
     monkeypatch.setattr(C, 'decide_pr', boom)
     assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'e')]) == 1
+
+
+def test_pr_reuse_always_runs_every_test_that_reads_the_pr_base():
+    """Codex review of a2a7a50: push uses event.before + full history, PR uses base.sha + shallow checkout, so a passed push
+    run does not cover tests that read ZB_GOLDEN_BASE. Every such test file must be in PR_BASE_TESTS (and exist)."""
+    readers = set()
+    for dp, dn, fn in os.walk(os.path.join(ROOT, 'tests')):
+        for f in fn:
+            if f.endswith('.py') and f != 'test_ci.py':
+                p = os.path.join(dp, f)
+                if 'ZB_GOLDEN_BASE' in open(p, encoding='utf-8').read():
+                    readers.add(os.path.relpath(p, ROOT).replace(os.sep, '/'))
+    assert readers and readers <= set(C.PR_BASE_TESTS), readers - set(C.PR_BASE_TESTS)
+    assert all(os.path.isfile(os.path.join(ROOT, *t.split('/'))) for t in C.PR_BASE_TESTS)
 
 
 def test_pr_reuse_scope_stays_docs_only():

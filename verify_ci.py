@@ -297,10 +297,19 @@ def cmd_pr_plan(a):
     return 0
 
 
+# Tests that read the PR base (ZB_GOLDEN_BASE) - the one thing a master push run cannot have checked for this PR, because the
+# push lane uses event.before with full history while the PR lane uses base.sha on a shallow checkout (Codex review of
+# a2a7a50). They always run on the PR reuse lane, so reuse never drops base-dependent coverage.
+PR_BASE_TESTS = ('tests/golden/test_ledger.py', 'tests/golden/test_hardening.py', 'tests/test_res01_manifest_ledger.py',
+                 'tests/test_causal_v4_execution_adapter.py')
+
+
 def cmd_pr_reused(a):
-    """Re-decides independently (does not trust the plan step), then runs static + manifest and records the reuse."""
+    """Re-decides independently (does not trust the plan step), then runs static + manifest + the base-dependent tests
+    and records the reuse."""
     rep = _report('fast', a.out)
-    return _record_reuse(rep, _safe(decide_pr, os.environ.get('GITHUB_EVENT_NAME', ''), a.base, a.head))
+    return _record_reuse(rep, _safe(decide_pr, os.environ.get('GITHUB_EVENT_NAME', ''), a.base, a.head),
+                         extra=lambda r: V.pytest_step(r, 'tests (PR-base dependent, always run)', list(PR_BASE_TESTS), 1800))
 
 
 def cmd_reused(a):
@@ -309,10 +318,11 @@ def cmd_reused(a):
     return _record_reuse(rep, decide(os.environ.get('GITHUB_EVENT_NAME', ''), a.before, a.head))
 
 
-def _record_reuse(rep, d):
+def _record_reuse(rep, d, extra=None):
     rep.data['reuse'] = d
     V.static_checks(rep)
     V.manifest_check(rep)
+    if extra is not None: extra(rep)
     if not d['reuse']:
         rep.step('docs-only reuse re-check', False, why=f"the reuse conditions do not hold: {d['why']}")
         return rep.finish()
