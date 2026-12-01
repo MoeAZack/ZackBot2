@@ -186,13 +186,13 @@ def test_backtest_side_gate_equals_masking_the_signals(seed):
 
 def test_backtest_trailing_entry_is_regated_when_it_fires(monkeypatch):
     bk = book_with_signals(5)
-    real = BG.align
-    def flip(table, t, step):                                             # gate open on signal bars, shut on every later bar
-        g = real(table, t, step); g.loc[:, 'long'] = False; g.loc[:, 'short'] = False
-        sig = bk._sig[('ema_mom', 'XUSDT', 'None')]
-        g.loc[sig['le'], 'long'] = True; g.loc[sig['se'], 'short'] = True
-        g.loc[np.roll(sig['le'] | sig['se'], 1), ['long', 'short']] = False
-        return g
+    sig = bk._sig[('ema_mom', 'XUSDT', 'None')]
+    T = pd.to_datetime(pd.Series(bk.t)).reset_index(drop=True)
+    on_l, on_s = set(T[sig['le']]), set(T[sig['se']])                     # gate open at the CLOSE of signal bars ...
+    off = set(T[np.roll(sig['le'] | sig['se'], 1)])                       # ... and shut at the close of the bar after
+    def flip(table, t, step):                                             # keyed by time: also right for the bar-open clock
+        t = pd.to_datetime(pd.Series(t)).reset_index(drop=True)
+        return pd.DataFrame({'long': [x in on_l and x not in off for x in t], 'short': [x in on_s and x not in off for x in t]})
     monkeypatch.setattr(BG, 'align', flip)
     g = flip(BG.gate_table(bk.btc_raw), bk.t, pd.Timedelta(hours=4))
     ok = lambda t: bool((g.long.values if t.side == 1 else g.short.values)[int(t.i_in) - 1])   # last closed candle at the fire
@@ -285,3 +285,43 @@ def test_validate_sleeve_accepts_only_known_side_gates():
     assert 'side_gate' not in app.validate_sleeve(dict(base), 0)
     assert 'side_gate' not in app.validate_sleeve(dict(base, side_gate=''), 0)
     with pytest.raises(ValueError, match='side gate'): app.validate_sleeve(dict(base, side_gate='daily'), 0)
+
+
+# ------------------------------------------------------------------ Codex r2 regressions
+def test_engine_gate_refuses_an_invalid_newest_close_and_never_borrows_the_previous_one(monkeypatch):
+    e, _ = mk_engine()
+    d = btc4h(n=600, drift=np.full(600, .002))                            # uptrend: the previous candle says long
+    for bad in (np.nan, np.inf, 0.0, -1.0):
+        x = d.copy(); x.loc[len(x) - 1, 'c'] = bad                        # timestamp is current, close is not valid
+        e.candles = lambda s, tf, x=x: x
+        e._g4 = None
+        clock_after(monkeypatch, x)
+        with pytest.raises(ValueError, match='newest close invalid'): e.btc4h_gate_now()
+        assert e._g4 is None                                              # nothing cached
+        assert e.entry_block(dict(SL, side_gate=GATE), 'BTCUSDT', 'LONG').startswith('BTC 4h gate unknown (BTC 4h newest close invalid')
+    x = d.copy(); x['c'] = np.nan                                         # no valid close at all -> same clear refusal
+    e.candles = lambda s, tf: x
+    with pytest.raises(ValueError, match='newest close invalid'): e.btc4h_gate_now()
+    e.candles = lambda s, tf: d
+    assert e.btc4h_gate_now() == dict(long=True, short=False)              # a valid newest close works again
+
+
+def test_trailing_fire_after_an_altcoin_gap_reads_btc_at_the_fire_bar_open():
+    n = 700
+    d = btc4h(n=n, drift=np.full(n, .002))                                # uptrend: long ...
+    d.loc[500, ['o', 'h', 'l', 'c']] = 1.0                                # ... BTC 4h candle 500 crashes -> short at its close
+    g = BG.btc4h_side_gate(d)
+    assert g.long.iloc[499] and g.short.iloc[500] and not g.long.iloc[500]
+    x = pd.DataFrame(dict(t=d.t, o=50.0, h=50.5, l=49.5, c=50.0, v=1.0))
+    x.loc[501, ['o', 'h', 'l', 'c']] = [50.0, 56.0, 50.0, 55.0]            # rebound in the candle AFTER the missing one
+    x = x.drop(index=[500]).reset_index(drop=True)                        # XUSDT misses candle 500 (the BTC flip)
+    bk = B.Book({'BTCUSDT': d, 'XUSDT': x})
+    assert len(bk.t) == n - 1 and pd.Timestamp(bk.t[500]) == d.t[501]
+    z = np.zeros(n - 1, bool); le = z.copy(); le[499] = True               # long signal at candle 499 close (gate long)
+    lx = z.copy(); lx[520] = True                                          # exit later, so the trade closes and is listed
+    bk._sig[('ema_mom', 'XUSDT', 'None')] = dict(le=le, se=z.copy(), lx=lx, sx=z.copy())
+    te = {'trail_entry': {'dev_atr': 1.0, 'max_bars': 8}}
+    ungated, _ = run(bk, **te)
+    assert list(ungated.i_in) == [500]                                    # the trailing entry fires in book bar 500 ...
+    gated, _ = run(bk, side_gate=GATE, **te)
+    assert len(gated) == 0                                                # ... after BTC turned short: the gate blocks it

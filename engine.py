@@ -7761,8 +7761,10 @@ class Engine:
             raise ValueError(f'BTC 4h candles not current (last {df.t.iloc[-1]}, expected {want})')
         last = str(df.t.iloc[-1])
         if getattr(self, '_g4', None) is None or self._g4[0] != last:
-            r = BG.btc4h_side_gate(df).iloc[-1]
-            self._g4 = (last, dict(long=bool(r['long']), short=bool(r['short'])))
+            tb = BG.gate_table(df)                             # the decision must come FROM that candle: an invalid newest
+            if not len(tb) or pd.Timestamp(tb.avail.iloc[-1]) != want + BG.H4:     # close never borrows the previous one
+                raise ValueError(f'BTC 4h newest close invalid ({df.t.iloc[-1]})')
+            self._g4 = (last, dict(long=bool(tb.long.iloc[-1]), short=bool(tb.short.iloc[-1])))
         return self._g4[1]
 
     def btc_move_1h(self):

@@ -209,13 +209,16 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
     RG = {k: RG[k].values for k in ('bull', 'bear', 'range')} if RG is not None else None
     bad_sg = {x['cfg'].get('side_gate') for x in SL} - {None, *BG.SIDE_GATES}
     if bad_sg: raise ValueError(f'unknown side_gate {sorted(map(str, bad_sg))}')
-    G4 = None
+    G4 = G4O = None
     if any(x['cfg'].get('side_gate') for x in SL):       # BTC4H-GATE-01: from BTC's own history, then on the book clock
         src = btc4h if btc4h is not None else getattr(book, 'btc_raw', None)
         if 'BTCUSDT' not in book.d or src is None or not len(src):
             raise ValueError('side_gate needs BTCUSDT candles (never another coin as a proxy)')
-        G4 = BG.align(BG.gate_table(src), book.t, pd.Timedelta(seconds=bar_sec))
+        tb, step = BG.gate_table(src), pd.Timedelta(seconds=bar_sec)
+        G4 = BG.align(tb, book.t, step)                    # decision at each bar's CLOSE (signal time)
+        G4O = BG.align(tb, pd.to_datetime(book.t) - step, step)   # decision at each bar's OPEN (a trailing fire inside it)
         G4 = {1: G4['long'].values, -1: G4['short'].values}
+        G4O = {1: G4O['long'].values, -1: G4O['short'].values}
     corr_w = max(20, int(round(30 * 86400 / bar_sec)))
     G = _gov_rules(governor)
     gmult, peak_mtm = 1.0, start
@@ -557,7 +560,7 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
             for s, te in list(sl['tpend'].items()):
                 if i > te['until'] or halted or s in sl['pos'] or len(sl['pos']) >= cfg['max_pos'] or \
                         (RR['btc_breaker'] and i <= breaker_until) or \
-                        (G4 is not None and cfg.get('side_gate') and not G4[te['side']][i - 1]):   # engine re-gates at the fire
+                        (G4O is not None and cfg.get('side_gate') and not G4O[te['side']][i]):   # engine re-gates at the fire
                     del sl['tpend'][s]; continue
                 a = book.arr[s]; sd = te['side']; o, h, l, c = a['o'][i], a['h'][i], a['l'][i], a['c'][i]
                 pts = [o, l, h, c] if c >= o else [o, h, l, c]
