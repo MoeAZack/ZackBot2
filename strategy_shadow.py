@@ -105,7 +105,7 @@ def config_of(slot):
     cfg = dict(key=key, tf=slot.get('tf', '4h'), sides=sorted(sides) if isinstance(sides, (list, tuple)) else sides,
                symbols=sorted(sym) if isinstance(sym, (list, tuple)) else sym, risk=float(slot['risk']),
                mgmt=S.merge_mgmt(key, slot.get('mgmt')), params={**(st.get('params') or {}), **(slot.get('params') or {})})
-    for k in ('trail_entry', 'when', 'pump_guard', 'hours', 'vol_max_pct'):
+    for k in ('trail_entry', 'when', 'side_gate', 'pump_guard', 'hours', 'vol_max_pct'):
         if slot.get(k) is not None: cfg[k] = slot[k]
     return cfg
 

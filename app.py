@@ -365,7 +365,7 @@ def run_backtest_job(job_id, req):
                 cfg.append(dict(key=sl['key'], share=float(sl['share']) / gshare, risk=sl['risk'], max_pos=int(sl['max_pos']), id=sl.get('id'),
                                 sides=sl.get('sides'), mgmt=sl.get('mgmt', {}), symbols=[s for s in symbols if s in raw],
                                 hours=sl.get('hours'), vol_max_pct=sl.get('vol_max_pct'), kelly=sl.get('kelly'),
-                                **{k: sl[k] for k in ('when', 'trail_entry', 'pump_guard') if sl.get(k) is not None}))
+                                **{k: sl[k] for k in ('when', 'side_gate', 'trail_entry', 'pump_guard') if sl.get(k) is not None}))
             gstart = start * gshare / total_share if len(groups) > 1 else start
             tr, cv = BT.run(book, cfg, start=gstart, max_lev=float(req.get('max_lev', 10)), daily_halt=float(req.get('daily_halt', 0.08)),
                             fund_per_bar=BT.FUND_PER_BAR * TF_SEC[tf] / 14400, exchange_rules=xapply, **(req.get('run_options') or {}))
@@ -1589,6 +1589,9 @@ def validate_sleeve(sl, i, allow_research=False):
     if sl.get('when') not in (None, 'any'):
         if sl['when'] not in ('bull', 'bear', 'range'): raise ValueError('market filter must be any, bull, bear or range')
         out['when'] = sl['when']
+    if sl.get('side_gate') not in (None, '', False):
+        if sl['side_gate'] not in S.SIDE_GATES: raise ValueError('side gate must be off or ' + ' / '.join(S.SIDE_GATES))
+        out['side_gate'] = sl['side_gate']
     if sl.get('trail_entry'):
         te = sl['trail_entry'] if isinstance(sl['trail_entry'], dict) else {}
         out['trail_entry'] = dict(dev_atr=_num(te.get('dev_atr', 0.5), 0.05, 10, 'trailing entry distance'),
