@@ -1616,6 +1616,9 @@ _PREFIX = (
     ('tradfi_policy', 'config', 'tradfi_policy'),                  # TRADFI-01 T4: strategy not mapped for this symbol
     ('TRADFI', 'filter', 'tradfi_off'),                            # TRADFI-01: off / live / oil
     ('regime unknown', 'regime', 'regime_unknown'),
+    ('BTC 4h gate unknown', 'regime', 'btc4h_gate_unknown'),       # BTC4H-GATE-01: gate input missing/stale -> fail closed
+    ('BTC 4h gate: ', 'regime', 'btc4h_gate'),                     # BTC4H-GATE-01: side off vs BTC 4h EMA200
+    ('unknown side gate', 'config', 'side_gate_unknown'),          # BTC4H-GATE-01: slot names an unknown side_gate
     ('pump guard', 'risk_gateway', 'pump_guard'),
     ('DCA basket without a hard stop', 'config', 'dca_no_stop'),
     ('DCA settings out of range', 'config', 'dca_range'),
