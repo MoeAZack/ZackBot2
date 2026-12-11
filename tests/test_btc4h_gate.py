@@ -325,3 +325,11 @@ def test_trailing_fire_after_an_altcoin_gap_reads_btc_at_the_fire_bar_open():
     assert list(ungated.i_in) == [500]                                    # the trailing entry fires in book bar 500 ...
     gated, _ = run(bk, side_gate=GATE, **te)
     assert len(gated) == 0                                                # ... after BTC turned short: the gate blocks it
+
+
+def test_btc4h_gate_refusals_get_their_own_audit_codes():
+    """Merge-train full run (11 Dec): the three entry_block gate texts fell into trade_audit other/other."""
+    import trade_audit as TA
+    assert TA.reason_code('BTC 4h gate unknown (BTC 4h newest close invalid)') == ('regime', 'btc4h_gate_unknown')
+    assert TA.reason_code('BTC 4h gate: longs off (BTC below 4h EMA200)') == ('regime', 'btc4h_gate')
+    assert TA.reason_code('unknown side gate foo (fail closed)') == ('config', 'side_gate_unknown')
