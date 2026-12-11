@@ -107,6 +107,15 @@ MS = {s: (d.t.astype('datetime64[ns]').astype('int64') // 10**6).values for s, d
 H1DIR = 'data_long/1h' if os.path.exists('data_long/1h/BTCUSDT_1h.csv') else 'data1h'
 H1 = {s: pd.read_csv(f'{H1DIR}/{s}_1h.csv', parse_dates=['t']) for s in ['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','DOGEUSDT','LINKUSDT','AVAXUSDT']}
 MS1 = {s: (d.t.astype('datetime64[ns]').astype('int64') // 10**6).values for s, d in H1.items()}
+# The bundled candles end on a fixed date, but app.get_candles asks for "the last N days before NOW" (real clock). Once the
+# files were ~2 months old, the 365-day 1h study got < 95% coverage and every 1h profile failed ('no 1h data for BTCUSDT')
+# on master and every PR. Serve the same candles with their times moved forward by a whole number of 4h candles so the
+# newest one is the latest CLOSED candle now: prices, order and 4h/1h alignment are unchanged; only the clock is current.
+_H4 = 4 * 3600 * 1000
+_BASE = max(int(v[-1]) for v in list(MS.values()) + list(MS1.values())) // _H4 * _H4
+CLOCK_SHIFT_MS = max(0, (int(time.time() * 1000) // _H4 - 2) * _H4 - _BASE)
+MS = {s: v + CLOCK_SHIFT_MS for s, v in MS.items()}
+MS1 = {s: v + CLOCK_SHIFT_MS for s, v in MS1.items()}
 POS = {}; STOPS = {}; N = [0]
 class Fake:
     def __init__(self, *a, **k): pass

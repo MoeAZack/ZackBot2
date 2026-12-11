@@ -510,24 +510,29 @@ class Futures:
     def _order(self, params, adds_risk=False):
         """Idempotent order placement: a client order id is attached; on a timeout / 5xx the order is looked up
         by that id instead of being re-sent, so a lost response can never create a second position.
-        A MARKET order that cannot be confirmed as filled raises AmbiguousOrder (tag = its client id)."""
+        A MARKET order that cannot be confirmed as filled raises AmbiguousOrder (tag = its client id).
+        LANE3-F1: an ambiguous POST is NEVER sent again. "Order does not exist" right after a lost answer does not prove
+        the first request was refused (the lookup can trail the matching engine, and Binance only rejects a duplicate
+        client id while the first order is still open - a filled MARKET order's id is free again). Every lookup that
+        finds nothing keeps the order unconfirmed; after the bounded lookups it raises AmbiguousOrder, and the caller's
+        durable record (write-ahead entry, lot['pending'], owned stop / take-profit id) is settled by reconcile from
+        the order record and the position over its own evidence window - only then is a new order (new id) sent."""
         params = dict(params); params.setdefault('newClientOrderId', new_cid())
         cid, tag = params['newClientOrderId'], f"c:{params['newClientOrderId']}"
         risk = dict(adds_risk=True) if adds_risk else {}       # CLOCK-1021: an entry gets one plain -1021 retry only
         try:
             return self._req('POST', '/fapi/v1/order', params, signed=True, retry=False, **risk)
         except (requests.RequestException, AmbiguousOrder) as first:
+            notfound = 0
             for i in range(4):
                 time.sleep(1 + i)
                 try:
                     o = self.get_order(params['symbol'], cid)
                 except (requests.RequestException, BinanceError, AmbiguousOrder):
                     continue
-                if o is None:                                   # never reached Binance -> safe to send once more
-                    try:
-                        return self._req('POST', '/fapi/v1/order', params, signed=True, retry=False, **risk)
-                    except (requests.RequestException, AmbiguousOrder) as e:
-                        raise AmbiguousOrder(f'order {cid} resend unconfirmed: {e}', tag)
+                if o is None:                                   # not visible YET: never proof it was refused - look again
+                    notfound += 1
+                    continue
                 if params.get('type') == 'MARKET' and o.get('status') not in FINAL_STATUS:
                     time.sleep(1)
                     try: o = self.get_order(params['symbol'], cid) or o
@@ -535,7 +540,8 @@ class Futures:
                     if o.get('status') not in FINAL_STATUS:
                         raise AmbiguousOrder(f"market order {cid} status {o.get('status')}", tag)
                 return o                        # AUD-03: a FINAL record (also EXPIRED / CANCELED) carries the executed qty
-            raise AmbiguousOrder(f'order {cid} unconfirmed after {first}', tag)
+            raise AmbiguousOrder(f'order {cid} unconfirmed after {first}'
+                                 + (f' (not found in {notfound} lookups - not re-sent)' if notfound else ''), tag)
 
     # ---------- public ----------
     def exchange_info(self):
@@ -836,6 +842,35 @@ class Futures:
             if e.code in (-2013,) + ALGO_UNSUPPORTED or 'not exist' in str(e.msg).lower(): return None
             raise
         return str(st).upper() if st else None
+
+    STOP_ABSENT_CODES = (-2013,)                   # Binance's explicit "Order does not exist" (documented, both endpoints)
+
+    def stop_state(self, symbol, tag):
+        """CAPS-01 r10 (Codex #365 ruling a): TYPED lookup of ONE stop by its tag, for deterministic emergency-stop ids.
+        -> (kind, status): kind 'live' (NEW), 'gone' (CANCELED/EXPIRED/REJECTED...), 'fired' (FILLED/TRIGGERED/...),
+        'absent' (ONLY Binance's explicit no-such-order code - and that is no lifetime proof: history retention) or
+        'unknown' (a failed / transient read, an unsupported endpoint, a missing or unrecognized status, a malformed answer).
+        One attempt, never raises. Unlike stop_status, None never stands for several different things."""
+        kind, _, oid = (tag or '').partition(':')
+        if kind not in ('o', 'c', 'a', 'ac') or not oid: return 'unknown', None
+        try:
+            if kind in ('o', 'c'):
+                q = dict(symbol=symbol, orderId=oid) if kind == 'o' else dict(symbol=symbol, origClientOrderId=oid)
+                r = self._req('GET', '/fapi/v1/order', q, signed=True, retry=False); key = 'status'
+            else:
+                r = self._req('GET', '/fapi/v1/algoOrder', dict(algoId=oid) if kind == 'a' else dict(clientAlgoId=oid),
+                              signed=True, retry=False); key = 'algoStatus'
+        except BinanceError as e:
+            if not isinstance(e, ExchangeUnavailable) and not is_transient(e) and e.code in self.STOP_ABSENT_CODES:
+                return 'absent', None
+            return 'unknown', None
+        except Exception:
+            return 'unknown', None
+        st = str(r.get(key) or '').upper() if isinstance(r, dict) else ''
+        if st == 'NEW': return 'live', st
+        if st in ('CANCELED', 'EXPIRED', 'REJECTED', 'EXPIRED_IN_MATCH'): return 'gone', st
+        if st in ('FILLED', 'PARTIALLY_FILLED', 'TRIGGERING', 'TRIGGERED', 'FINISHED'): return 'fired', st
+        return 'unknown', st or None
 
     def stop_fill(self, symbol, tag):
         """Read-only. The executed order behind ONE stop tag, so a vanished exchange stop is booked at its actual fill:
