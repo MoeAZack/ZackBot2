@@ -157,6 +157,10 @@ class ReasonCode(enum.StrEnum):
     # ---- RISK-FILL-01 (#179): post-fill risk check on the measured entry price
     EXIT_RISK_TRIM = 'exit.risk_trim'
     EXIT_RISK_UNWIND = 'exit.risk_unwind'
+    # BTC4H-GATE-01 (#374/#375) per-slot side gate refusals - appended (registry is append-only)
+    REGIME_BTC4H_GATE = 'regime.btc4h_gate'
+    REGIME_BTC4H_GATE_UNKNOWN = 'regime.btc4h_gate_unknown'
+    CONFIG_SIDE_GATE_UNKNOWN = 'config.side_gate_unknown'
 
     @property
     def namespace(self):
@@ -293,6 +297,10 @@ MEANING = {
                       'plus tolerance (the kept quantity fits the plan; the stop is unchanged)',
     R.EXIT_RISK_UNWIND: 'reduce-only close of the whole position: the measured fill put its risk at or beyond the ceiling, '
                         'at or through the stop, or left a remainder below the exchange minimum',
+    R.REGIME_BTC4H_GATE: 'the slot side gate is off: a long needs the last closed BTC 4h close above its 4h EMA200, a short below',
+    R.REGIME_BTC4H_GATE_UNKNOWN: 'the BTC 4h side gate cannot be read (missing, stale or invalid BTC candles): a gated slot does '
+                                 'not trade blind',
+    R.CONFIG_SIDE_GATE_UNKNOWN: 'the slot names a side gate this build does not know: refused (fail closed)',
 }
 del R
 
