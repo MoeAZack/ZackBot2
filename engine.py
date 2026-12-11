@@ -4510,7 +4510,7 @@ class Engine:
         fr = self._order_result(l['symbol'], pd_.get('cid'), pd_['qty'])
         if fr['state'] == 'final':                                       # AUD-03: Binance's own final answer decides
             got, px = fr['qty'], fr['px'] or pd_['px']
-            del l['pending']
+            del l['pending']; self.resolve(f'pending-unknown|{key}', f"{l['symbol']} {pd_['kind']}: order record found")
             if got <= 0:
                 log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} did not execute (order record) - will retry")
                 return True
@@ -4528,16 +4528,18 @@ class Engine:
             if fin or l['qty'] <= 0: self._finish(key, fin or pd_['why'])
             else: self._replace_stop(l)
             return True
-        if fr['state'] != 'nosource':                                    # AUD-03 r1: a KNOWN order is decided only by its record
-            if fr['state'] == 'notfound' and age > 20:                   # Binance has no such order: it never executed
-                del l['pending']; log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} never reached Binance - will retry")
-                return True
-            if age > 300:                                                # no record within the evidence window: timed resync
-                del l['pending']
-                self.err(f"{l['symbol']} [{l['sleeve']}] could not read the order record of a {pd_['kind']} for 5 min "
-                         f"({fr['state']}) - resyncing to the exchange")
-                return False
+        if fr['state'] not in ('nosource', 'notfound'):                  # AUD-03 r1: a KNOWN order is decided only by its record
+            # LANE3-F1 r2 (Codex #360): a record that is not final yet ('pending') or cannot be read is not proof that the
+            # order did not execute - it stays owned and quarantined; after 5 min the owner is alerted, it is never released
+            if age > 300:
+                self._quarantine_alert(f'pending-unknown|{key}', l['symbol'], l['side'], l['sleeve'], pd_['kind'], pd_.get('cid'),
+                                       age, what=f"order record {fr['state']} on Binance")
             return None                                                  # wait: the position alone could pick the wrong cause
+        # LANE3-F1: 'not found' is NOT proof that it never executed (a lookup can trail the matching engine, and Binance
+        # documents no time after which an accepted request can no longer execute). A position that shows the fill books
+        # it; otherwise the intent stays QUARANTINED (owned, no retry, the lot keeps its stop) until Binance shows the
+        # order or the position moves - after 5 min the owner is alerted, it is never released on two negatives alone
+        quarantine = fr['state'] == 'notfound'
         # a close of the whole position includes that dust (close_lot), and a position never goes below zero
         target = max(0.0, expected - pd_['qty']) if pd_['kind'] == 'close' else expected + pd_['qty']
         near = lambda d: -tol <= d <= tol                                # whole step multiples: only float noise is tolerated
@@ -4545,7 +4547,7 @@ class Engine:
         filled = near(have - target) or (near_dust(have - target) and not near_dust(have - expected))
         never = not filled and (near(have - expected) or (near_dust(have - expected) and not near_dust(have - target)))
         if filled:                                                       # it filled
-            del l['pending']
+            del l['pending']; self.resolve(f'pending-unknown|{key}', f"{l['symbol']} {pd_['kind']}: filled (position)")
             if pd_['kind'] == 'close':
                 self._apply_close(l, pd_['qty'], pd_['px'], pd_['why'])
             else:
@@ -4561,6 +4563,9 @@ class Engine:
             if fin or l['qty'] <= 0: self._finish(key, fin or pd_['why'])
             else: self._replace_stop(l)
             return True
+        if quarantine:
+            if age > 300: self._quarantine_alert(f'pending-unknown|{key}', l['symbol'], l['side'], l['sleeve'], pd_['kind'], pd_.get('cid'), age)
+            return None
         if never and age > 20:                                           # it never filled
             del l['pending']; log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} did not fill - will retry"); return True
         if age > 300:
@@ -6124,6 +6129,8 @@ class Engine:
         if Sg.get('ENTRIES_PAUSED'): return 'entries paused'
         if self.exchange_state().get('state') == 'outage': return OUTAGE_ADD     # T05b final: an add is new exposure
         if lot.get('stop_dirty'): return 'stop not confirmed yet'
+        if (lot['symbol'], lot['side']) in self._unconfirmed_claims():   # LANE3-F1-entry: an entry there may still execute
+            return 'an unconfirmed entry on this coin/side is not resolved yet'
         blk = self.stop_missing_block(lot['symbol'])               # AUD-04: a stop on this coin is missing on Binance
         if blk: return blk
         if lot.get('manual'): return 'manual trade (no adds)'
@@ -6208,7 +6215,9 @@ class Engine:
         resting = {}                       # maker entry orders still working: their fills are not in a lot yet
         for r_ in st.get('resting_entries', {}).values():
             resting[(r_['symbol'], r_['side'])] = resting.get((r_['symbol'], r_['side']), 0.0) + r_['qty']
-        for k_, q_ in self._unconfirmed_claims().items(): resting[k_] = resting.get(k_, 0.0) + q_   # AUD-03b: not untracked
+        for u_ in (st.get('unconfirmed_entries') or {}).values():     # AUD-03b: not untracked - except (LANE3-F1-entry r2)
+            if u_.get('unknown_origin'): continue                         # a quarantined id with a position it cannot claim
+            k_ = (u_['symbol'], u_['side']); resting[k_] = resting.get(k_, 0.0) + u_['qty']
         for (sym, side), have in live.items():
             if (sym, side) not in groups and have > 0:
                 # one whole step of a position with no lot is real (e.g. 0.001 BTC = a tradable ~$120 orphan): the same sub-step
@@ -7615,6 +7624,21 @@ class Engine:
         cid = str(r.get('client_id') or '')
         return r['tag'] in owned or bool(cid and (f'c:{cid}' in owned or f'ac:{cid}' in owned))
 
+    def _entry_quarantine_alert(self, uk, u, state, age, extra=0.0):
+        """LANE3-F1-entry: one keyed alert (and one push) for an unconfirmed entry held as unresolved."""
+        key = f'entry-unknown|{uk}'
+        what = 'not found on Binance' if state == 'notfound' else f'order record {state} on Binance'
+        if (self.health.get('incidents', {}).get(key) or {}).get('open'):
+            more = f' - a position of {extra:g} of unknown origin is NOT adopted (reported as untracked)' if extra > 0 else ''
+            self.err(f"ENTRY {u['symbol']} {u['side']} {u.get('cid')}: still {what}{more}", key=key); return
+        pos = (f'a position of {extra:g} of unknown origin is on Binance (NOT adopted as this entry; reported as untracked, '
+               'its provisional stop kept)') if extra > 0 else 'no position has appeared'
+        msg = (f"ENTRY {u['symbol']} {u['side']}: unconfirmed entry (client id {u.get('cid')}) {what} for {int(age // 60)} min "
+               f'and {pos} - held as unresolved: no second entry on this coin/side while it could still '
+               'execute. Check the order history on Binance')
+        self.err(msg, key=key)
+        self.notify(f'⚠️ {msg}.')
+
     def _unconfirmed_claims(self):
         out = {}
         for u in (self.state.get('unconfirmed_entries') or {}).values():
@@ -7734,7 +7758,7 @@ class Engine:
             fr = self._order_result(sym, u.get('cid'), u['qty'])
             if fr['state'] == 'final':                                     # 1. the order's final record decides
                 got = fr['qty']
-                ue.pop(uk, None)
+                ue.pop(uk, None); self.resolve(f'entry-unknown|{uk}', f'ENTRY {sym} {side}: order record found')
                 if got > 0:
                     px = fr['px'] or plan['px']
                     log.info(f"ENTRY {sym} {side} unconfirmed -> confirmed from its order record: {got} @ {px}")
@@ -7754,20 +7778,49 @@ class Engine:
             extra = self._rd(min(u['qty'], max(0.0, live.get((sym, side), 0.0) - lots_q - rest_q - add_q)), r['step'])
             u['seen_qty'] = extra                                          # AUD-04: size this entry owns NOW (stop verifier)
             self._prov_set(uk, u, extra)                                   # 2. protect exactly what is unresolved
-            if extra > 0:
+            known = bool(u.get('cid')) and fr['state'] != 'nosource'
+            if extra > 0 and known:                                        # 3b'. LANE3-F1-entry r2 (Codex #366 ruling)
+                # a KNOWN client id whose record is not final: a position on this coin/side is NOT proof that it is this
+                # order's fill (a manual / foreign position can match by coin, side and time) - never adopted on a timer or an
+                # aggregate match. The entry stays quarantined until its final record; after 5 min the unidentified size is
+                # reported UNTRACKED (reconcile: alert + no new risk on that coin/side) while its provisional stop stays
+                if age > UNCONF_ADOPT_S:
+                    if not u.get('unknown_origin'): u['unknown_origin'] = True; self.save_state()
+                    self._entry_quarantine_alert(uk, u, fr['state'], age, extra=extra)
+            elif extra > 0:
                 if age > UNCONF_ADOPT_S:                                   # 3b. no record in 5 min: adopt the position
-                    ue.pop(uk, None)
+                    ue.pop(uk, None); self.resolve(f'entry-unknown|{uk}', f'ENTRY {sym} {side}: adopted from the position')
                     px = (self.marks or {}).get(sym) or plan['px']
                     self.err(f"ENTRY {sym} {side} could not be confirmed from its order record ({fr['state']}) - adopted from "
                              f"the position ({extra} @ mark {px})")
                     self._create_lot(plan, extra, px, adopt_stop=u.get('prov'))
                     self._px_unmeasured(self.state['lots'].get(self._last_lot_key))   # FILL-PNL-01: adopted at the mark
                     self.save_state()
+            elif known:                                                    # 3a'. LANE3-F1-entry (Codex #360 ruling 1)
+                if u.pop('unknown_origin', None): self.save_state()        # the unidentified size is gone again
+                # a KNOWN client id that Binance does not show (not found, a record that is not final, or unreadable) and no
+                # position yet is NOT proof that it never executed: the intent stays owned (it keeps blocking a second entry
+                # on this coin/side and its provisional protection follows any late fill), and after 5 min the owner is
+                # alerted - never forgotten on a timer or on two negatives. A crash before the send stays here too (fail closed)
+                if age > UNCONF_ADOPT_S:
+                    self._entry_quarantine_alert(uk, u, fr['state'], age)
             elif age > (UNCONF_DROP_S if fr['state'] in ('notfound', 'nosource') else UNCONF_ADOPT_S):   # 3a. never executed
                 ue.pop(uk, None)
                 if u.get('prov'): self._cancel_or_park(sym, u['prov'])
                 log.info(f"ENTRY {sym} {side} unconfirmed -> nothing on Binance after {int(age)} s ({fr['state']}), forgotten")
                 self.save_state()
+
+    def _quarantine_alert(self, key, sym, side, sleeve, kind, cid, age, what='not found on Binance'):
+        """LANE3-F1: an order whose answer was lost and whose outcome Binance does not prove (not found, a record that is not
+        final or cannot be read, no position change) is kept as unresolved - never released for a retry on a timer or on
+        absence alone. One keyed alert (and one push) for the owner."""
+        if (self.health.get('incidents', {}).get(key) or {}).get('open'):
+            self.err(f'{sym} {side} [{sleeve}] {kind} {cid}: still {what}', key=key); return
+        msg = (f'{sym} {side} [{sleeve}]: unconfirmed {kind} (client id {cid}) {what} for {int(age // 60)} min and '
+               'its outcome is not proven - held as unresolved: nothing is re-sent while it could still execute. Check '
+               'the order history on Binance')
+        self.err(msg, key=key)
+        self.notify(f'⚠️ {msg}.')
 
     def _create_lot(self, plan, qty, fill, maker_qty=0.0, adopt_stop=None, cost_ref=None):
         """Record a filled entry as a lot and protect it with its exchange stop (recorded BEFORE the stop is sent)."""
