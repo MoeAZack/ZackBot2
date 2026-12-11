@@ -119,3 +119,6 @@ execution.lev_tier
 filter.ai_unavailable
 exit.risk_trim
 exit.risk_unwind
+regime.btc4h_gate
+regime.btc4h_gate_unknown
+config.side_gate_unknown

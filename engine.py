@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 import strategies as S
+import btc_gate as BG                                       # BTC4H-GATE-01
 import prot as PROT
 import trade_audit as TA
 import paper_books as PB
@@ -1819,7 +1820,7 @@ class Engine:
         #   non-blocking writer contract as T05 fills; the in-memory window keeps only slimmed final trade records)
         self._audit_restored = set()                     # T05a: lots restored without tracking data (flagged late on first observe)
         self._audit_start()
-        self._btc1h = None; self._fund = {}; self._regime = None; self._rule_warns = []
+        self._btc1h = None; self._fund = {}; self._regime = None; self._g4 = None; self._rule_warns = []
         self._sig_raw = {}                        # T05a: '<sleeve>|<symbol>' -> raw long/short flags before side masking
         self._audit_rg = {}                       # T05a owner scope: (symbol, tf) -> trend snapshot of the last CLOSED candle (cycle)
         self._audit_mso = {}                      # T05a owner scope: missed short opportunities since start (bounded, memory)
@@ -7040,6 +7041,15 @@ class Engine:
                 if not rg.get(when): return f'regime: {S.regime_label(rg)} market'
             except Exception as e:
                 return f'regime unknown ({e})'                 # a slot restricted to a regime does not trade blind
+        sgk = sl.get('side_gate')
+        if sgk:                                            # BTC4H-GATE-01: longs only above / shorts only below BTC 4h EMA200
+            if sgk not in BG.SIDE_GATES: return f'unknown side gate {str(sgk)[:20]} (fail closed)'
+            try:
+                g = self.btc4h_gate_now()
+            except Exception as e:
+                return f'BTC 4h gate unknown ({e})'            # fail closed: a gated slot does not trade blind
+            if not g['long' if side == 'LONG' else 'short']:
+                return f"BTC 4h gate: {side.lower()}s off (BTC {'above' if g['long'] else 'below' if g['short'] else 'not yet ranked vs'} 4h EMA200)"
         pg = sl.get('pump_guard') or Sg.get('PUMP_GUARD') or {}
         if pg.get('max_candle_atr') and sg and sg.get('rng_atr', 0) > pg['max_candle_atr']:
             return f"pump guard: signal candle {sg['rng_atr']:.1f} ATR > {pg['max_candle_atr']}"
@@ -7596,7 +7606,7 @@ class Engine:
     # Evidence never feeds trading: self.history keeps its 3000-row trading window untouched; the open cohort's closed rows
     # live in their own append-only cohort_rows.jsonl (self.cohort_rows), which only the ledger and the pack read.
     COHORT_CODE = ('engine.py', 'strategies.py', 'paper_books.py', 'book_ledger.py', 'backtest.py',
-                   'candidate_activation.py')
+                   'candidate_activation.py', 'btc_gate.py')        # BTC4H-GATE-01: the gate decides entry eligibility
     COHORT_VOLATILE = ('CAP_ADJ', 'CAP_CYCLES', 'CAP_SINCE')
     BOUNDARY_BUSY = ('lots', 'pending_entries', 'resting_entries', 'unconfirmed_entries', 'grids')
 
@@ -8562,6 +8572,22 @@ class Engine:
             r = S.regime(df).iloc[-1]
             self._regime = (last, dict(bull=bool(r['bull']), bear=bool(r['bear']), range=bool(r['range'])))
         return self._regime[1]
+
+    def btc4h_gate_now(self):
+        """BTC4H-GATE-01: per-side gate of the last closed BTC 4h candle: dict(long, short) - strategies.btc4h_side_gate
+        (shared with the backtest). Cached per closed candle."""
+        df = self.candles('BTCUSDT', '4h')
+        if not len(df): raise ValueError('no closed BTC 4h candles')
+        want = pd.Timestamp((math.floor(time.time() / 14400) - 1) * 14400, unit='s')   # open of the last CLOSED 4h candle
+        if pd.Timestamp(df.t.iloc[-1]) != want:                # stale or ahead: never decide (or cache) on the wrong candle
+            raise ValueError(f'BTC 4h candles not current (last {df.t.iloc[-1]}, expected {want})')
+        last = str(df.t.iloc[-1])
+        if getattr(self, '_g4', None) is None or self._g4[0] != last:
+            tb = BG.gate_table(df)                             # the decision must come FROM that candle: an invalid newest
+            if not len(tb) or pd.Timestamp(tb.avail.iloc[-1]) != want + BG.H4:     # close never borrows the previous one
+                raise ValueError(f'BTC 4h newest close invalid ({df.t.iloc[-1]})')
+            self._g4 = (last, dict(long=bool(tb.long.iloc[-1]), short=bool(tb.short.iloc[-1])))
+        return self._g4[1]
 
     def btc_move_1h(self):
         """|%| close-to-close move of BTC over the last closed 1h candle (refreshed at most once a minute)."""

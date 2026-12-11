@@ -27,6 +27,7 @@ AMEND = os.path.join(ROOT, 'contracts', 'factory_f01_impl_01', 'pin_amendment.v1
 EVICT_AMEND = os.path.join(ROOT, 'contracts', 'cand_evict_ack_01', 'pin_amendment.v1.json')   # Codex 6518282215
 LANE3_F5_AMEND = os.path.join(ROOT, 'contracts', 'lane3_f5', 'pin_amendment.v1.json')   # LANE3-F5 (ACCEPTED, integration PR)
 F6_AMEND = os.path.join(ROOT, 'contracts', 'lane3_f6', 'pin_amendment.v1.json')            # LANE3-F6 (ACCEPTED, integration PR)
+BTC4H_AMEND = os.path.join(ROOT, 'contracts', 'btc4h_gate_01', 'pin_amendment.v1.json')   # BTC4H-GATE-01 (ACCEPTED, #374)
 
 
 def _manifest_pins():
@@ -35,7 +36,7 @@ def _manifest_pins():
     pins = dict(json.load(open(MANIFEST, encoding='utf-8'))['pins_expected'])
     for k, ch in json.load(open(EVICT_AMEND, encoding='utf-8'))['amended'].items():
         assert pins[k] == ch['to'] != ch['from'], k
-    for path in (LANE3_F5_AMEND, F6_AMEND):                          # LANE3 F5/F6 (ACCEPTED, applied by the integration PR)
+    for path in (LANE3_F5_AMEND, F6_AMEND, BTC4H_AMEND):             # LANE3 F5/F6 + BTC4H (ACCEPTED, applied by integration)
         for k, ch in json.load(open(path, encoding='utf-8'))['amended'].items():
             assert pins[k] == ch['to'] != ch['from'], k
     return pins

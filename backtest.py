@@ -9,6 +9,7 @@ Costs: taker fee + slippage per side, funding cost on every open position.
 import numpy as np
 import pandas as pd
 import strategies as S
+import btc_gate as BG
 import prot as PROT
 import feasibility as F
 
@@ -43,6 +44,7 @@ class Book:
                 inside = pd.to_datetime(d.t); inside = inside[(inside >= lo) & (inside <= hi)]
                 if len(inside) != len(common): self.gaps[s_] = int(len(inside) - len(common))
         self.syms = list(clean)
+        self.btc_raw = clean.get('BTCUSDT')            # BTC4H-GATE-01: BTC's own history, before the cross-coin intersection
         self.d = {s_: S.indicators(d[pd.to_datetime(d.t).isin(common)].reset_index(drop=True)) for s_, d in clean.items()}
         self.t = self.d[self.syms[0]].t
         btc = 'BTCUSDT' if 'BTCUSDT' in self.d else self.syms[0]
@@ -140,7 +142,7 @@ def path_points(o, h, l, c, side, worst=False):
 
 def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=None, warmup=220, fund_per_bar=None, pessimistic='path',
         entry_order='market', fee_maker=None, maker_fallback=True, pump_guard=None, risk_rules=None, governor=None,
-        maint_margin=0.005, btc1h=None, exchange_rules=None, fill_log=None):
+        maint_margin=0.005, btc1h=None, exchange_rules=None, fill_log=None, btc4h=None):
     """pessimistic: how a stop tightened during a candle (breakeven / trailing / runner) is checked against that same candle.
     'path' (default): the declared price path (path_points: candle colour, doji = worst case for the side); 'worst': the
     worst-case path (favourable extreme first, adverse last) on every candle; False: never (old v2).
@@ -154,6 +156,8 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
       governor    {'rules': [{'if': 'growth_gte'|'dd_gte', 'value': pct, 'then': {'risk_mult': m}, 'until': 'new_high'|'reset'|None}]}
       maint_margin cross-margin liquidation check per bar (0 = off)
       btc1h       optional BTC 1h candles (t,c) for the 'BTC moved X% in the last hour' rules on a 4h book
+      btc4h       optional BTC candles (t,c; 4h or finer) for the side_gate EMA - pass a longer history than the book so the
+                  4h EMA200 is warm from the first bar; default: the book's own BTC candles before the cross-coin intersection
       exchange_rules BT02 execution feasibility: a snapshot (feasibility / exchange_rules.py) or {symbol: rule}. Entries and
                   adds (DCA safety orders, pyramid adds) are floored to the symbol's step and skipped - never rounded up - when
                   below minQty / minNotional (feasibility.size_check, the engine's own check). None (default) = the legacy
@@ -162,7 +166,8 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
       fill_log    None (default) or a list: when a list, every fill (entry / dca / add / partial and full exit) is appended
                   as a dict with its reference price BEFORE the legacy slippage (research re-pricing, Codex 6245962231).
                   Recording only - the run's trades and curve are identical with or without it.
-    sleeve extras: 'when' ('any'|'bull'|'bear'|'range'), 'trail_entry' {'dev_atr','max_bars'}, 'pump_guard', mgmt 'tps', 'ttp'."""
+    sleeve extras: 'when' ('any'|'bull'|'bear'|'range'), 'side_gate' ('btc4h_ema200': longs only when the last closed BTC 4h
+    close is above its 4h EMA200, shorts only below; BG.btc4h_side_gate), 'trail_entry' {'dev_atr','max_bars'}, 'pump_guard', mgmt 'tps', 'ttp'."""
     FPB = FUND_PER_BAR if fund_per_bar is None else fund_per_bar
     FM = FEE_MAKER if fee_maker is None else fee_maker
     """sleeves: list of dict(key, share, risk, max_pos, sides(optional: long/short/both), mgmt(optional overrides),
@@ -202,6 +207,18 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
     MV = _btc_move_1h(book, btc, bar_sec, btc1h) if need_mv else None
     RG = S.regime(book.d[btc]) if any(x['cfg'].get('when', 'any') not in (None, 'any') for x in SL) else None
     RG = {k: RG[k].values for k in ('bull', 'bear', 'range')} if RG is not None else None
+    bad_sg = {x['cfg'].get('side_gate') for x in SL} - {None, *BG.SIDE_GATES}
+    if bad_sg: raise ValueError(f'unknown side_gate {sorted(map(str, bad_sg))}')
+    G4 = G4O = None
+    if any(x['cfg'].get('side_gate') for x in SL):       # BTC4H-GATE-01: from BTC's own history, then on the book clock
+        src = btc4h if btc4h is not None else getattr(book, 'btc_raw', None)
+        if 'BTCUSDT' not in book.d or src is None or not len(src):
+            raise ValueError('side_gate needs BTCUSDT candles (never another coin as a proxy)')
+        tb, step = BG.gate_table(src), pd.Timedelta(seconds=bar_sec)
+        G4 = BG.align(tb, book.t, step)                    # decision at each bar's CLOSE (signal time)
+        G4O = BG.align(tb, pd.to_datetime(book.t) - step, step)   # decision at each bar's OPEN (a trailing fire inside it)
+        G4 = {1: G4['long'].values, -1: G4['short'].values}
+        G4O = {1: G4O['long'].values, -1: G4O['short'].values}
     corr_w = max(20, int(round(30 * 86400 / bar_sec)))
     G = _gov_rules(governor)
     gmult, peak_mtm = 1.0, start
@@ -352,10 +369,11 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
         return p
 
     def entry_filters(sl, s, side, i):
-        """Signal-time filters shared with the engine's entry gate: regime, pump guard, BTC breaker."""
+        """Signal-time filters shared with the engine's entry gate: regime, BTC 4h side gate, pump guard, BTC breaker."""
         cfg = sl['cfg']
         when = cfg.get('when', 'any')
         if RG is not None and when not in (None, 'any') and not RG[when][i]: return 'regime'
+        if G4 is not None and cfg.get('side_gate') and not G4[side][i]: return 'side_gate'
         pg = sl['pg']
         if pg:
             a = book.arr[s]
@@ -541,7 +559,8 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
             # trailing entries: enter when price rebounds dev_atr ATR from the extreme since the signal (candle path)
             for s, te in list(sl['tpend'].items()):
                 if i > te['until'] or halted or s in sl['pos'] or len(sl['pos']) >= cfg['max_pos'] or \
-                        (RR['btc_breaker'] and i <= breaker_until):
+                        (RR['btc_breaker'] and i <= breaker_until) or \
+                        (G4O is not None and cfg.get('side_gate') and not G4O[te['side']][i]):   # engine re-gates at the fire
                     del sl['tpend'][s]; continue
                 a = book.arr[s]; sd = te['side']; o, h, l, c = a['o'][i], a['h'][i], a['l'][i], a['c'][i]
                 pts = [o, l, h, c] if c >= o else [o, h, l, c]
@@ -615,7 +634,7 @@ def run(book, sleeves, start=500.0, max_lev=10.0, daily_halt=0.08, t0=None, t1=N
                     if sl['volr'] and sl['volr'][s][i] > cfg['vol_max_pct']: continue
                     side = 1 if g['le'][i] else (-1 if g['se'][i] else 0)
                     if not side: continue
-                    if RG is not None or sl['pg'] or RR['btc_breaker']:
+                    if RG is not None or G4 is not None or sl['pg'] or RR['btc_breaker']:
                         why = entry_filters(sl, s, side, i)
                         if why: blocked[why] = blocked.get(why, 0) + 1; continue
                     te = cfg.get('trail_entry')

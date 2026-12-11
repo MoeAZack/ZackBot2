@@ -181,7 +181,7 @@ def run_replay(raw, sleeves, t0, steps=6, start=500.0, tf_sec=14400, quiet=True,
         base = E.CORE8 if sl['symbols'] == 'core8' else syms if sl['symbols'] == 'all' else sl['symbols']
         return [x for x in base if x in syms]
     cfg = [dict(key=s['key'], share=s['share'], risk=s['risk'], max_pos=s['max_pos'], symbols=order(s), sides=s['sides'], mgmt=s['mgmt'],
-                **{k: s[k] for k in ('when', 'trail_entry', 'pump_guard') if s.get(k) is not None}) for s in sleeves]
+                **{k: s[k] for k in ('when', 'side_gate', 'trail_entry', 'pump_guard') if s.get(k) is not None}) for s in sleeves]
     t2, c2 = B.run(bk, cfg, start=start, max_lev=10, t0=D[syms[0]].t[t0 + 1], fund_per_bar=B.FUND_PER_BAR * tf_sec / 14400,
                     exchange_rules=exchange_rules)
 
