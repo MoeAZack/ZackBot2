@@ -1225,6 +1225,7 @@ def _validate_lot(k, l):
     _str(l.get('stop_miss_why'), w + '.stop_miss_why', opt=True, choices=STOP_MISS_ORDER)
     _str(l.get('stop_foreign'), w + '.stop_foreign', _TAG_RE, opt=True)
     _num(l.get('stop_confirmed_t'), w + '.stop_confirmed_t', opt=True)
+    _str(l.get('stop_short'), w + '.stop_short', opt=True)              # LANE3-F2: listed stop does not cover the lot
     _bool(l.get('restored_from_bak'), w + '.restored_from_bak', opt=True)
     _str(l.get('tp_id'), w + '.tp_id', _TAG_RE, opt=True)                 # resting take-profit (mgmt.resting_tp)
     _str(l.get('tp_cid'), w + '.tp_cid', _CID_RE, opt=True); _str(l.get('tp_acid'), w + '.tp_acid', _CID_RE, opt=True)
@@ -4108,6 +4109,10 @@ class Engine:
         Returns True when Binance confirmed the cancel (or that it was already gone), False when it was only parked -
         parking is bookkeeping, not proof that the stop is gone (AUD-04 r3). Existing callers may ignore the result."""
         if self.dry or not tag: return True
+        holder = next((k for k, l in self.state['lots'].items() if l['symbol'] == sym and l.get('stop_id') == tag), None)   # r2: per coin
+        if holder is not None:                                  # LANE3-F2 r1 (Codex #361): a stop that a LIVE lot still records
+            log.warning(f'{sym} stop {tag} not cancelled: lot {holder} still records it as its protection')   # is that lot's
+            return False                                        # protection (a shared carrier) - never cancelled from here
         try:
             self.trade.cancel(sym, tag); return True
         except Exception as e:
@@ -4158,6 +4163,7 @@ class Engine:
             return False
         old = lot.get('stop_id')
         lot['stop_id'], lot['stop'], lot['stop_dirty'], lot['last_order_t'] = new, new_stop, False, time.time()
+        lot.pop('stop_short', None)                        # LANE3-F2: a new full-size stop - judged again by the verifier
         lot['stop_confirmed_t'] = lot['stop_placed_t'] = self.clock()      # AUD-04: Binance accepted it (id known) - re-verified
         self._clock_ok('a stop was placed')                # CLOCK-1021: a stop got through again
         lot['stop_miss'] = 0; lot.pop('stop_miss_t', None); lot.pop('stop_miss_why', None)   # on the open-order list shortly,
@@ -4503,7 +4509,7 @@ class Engine:
         fr = self._order_result(l['symbol'], pd_.get('cid'), pd_['qty'])
         if fr['state'] == 'final':                                       # AUD-03: Binance's own final answer decides
             got, px = fr['qty'], fr['px'] or pd_['px']
-            del l['pending']
+            del l['pending']; self.resolve(f'pending-unknown|{key}', f"{l['symbol']} {pd_['kind']}: order record found")
             if got <= 0:
                 log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} did not execute (order record) - will retry")
                 return True
@@ -4521,16 +4527,18 @@ class Engine:
             if fin or l['qty'] <= 0: self._finish(key, fin or pd_['why'])
             else: self._replace_stop(l)
             return True
-        if fr['state'] != 'nosource':                                    # AUD-03 r1: a KNOWN order is decided only by its record
-            if fr['state'] == 'notfound' and age > 20:                   # Binance has no such order: it never executed
-                del l['pending']; log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} never reached Binance - will retry")
-                return True
-            if age > 300:                                                # no record within the evidence window: timed resync
-                del l['pending']
-                self.err(f"{l['symbol']} [{l['sleeve']}] could not read the order record of a {pd_['kind']} for 5 min "
-                         f"({fr['state']}) - resyncing to the exchange")
-                return False
+        if fr['state'] not in ('nosource', 'notfound'):                  # AUD-03 r1: a KNOWN order is decided only by its record
+            # LANE3-F1 r2 (Codex #360): a record that is not final yet ('pending') or cannot be read is not proof that the
+            # order did not execute - it stays owned and quarantined; after 5 min the owner is alerted, it is never released
+            if age > 300:
+                self._quarantine_alert(f'pending-unknown|{key}', l['symbol'], l['side'], l['sleeve'], pd_['kind'], pd_.get('cid'),
+                                       age, what=f"order record {fr['state']} on Binance")
             return None                                                  # wait: the position alone could pick the wrong cause
+        # LANE3-F1: 'not found' is NOT proof that it never executed (a lookup can trail the matching engine, and Binance
+        # documents no time after which an accepted request can no longer execute). A position that shows the fill books
+        # it; otherwise the intent stays QUARANTINED (owned, no retry, the lot keeps its stop) until Binance shows the
+        # order or the position moves - after 5 min the owner is alerted, it is never released on two negatives alone
+        quarantine = fr['state'] == 'notfound'
         # a close of the whole position includes that dust (close_lot), and a position never goes below zero
         target = max(0.0, expected - pd_['qty']) if pd_['kind'] == 'close' else expected + pd_['qty']
         near = lambda d: -tol <= d <= tol                                # whole step multiples: only float noise is tolerated
@@ -4538,7 +4546,7 @@ class Engine:
         filled = near(have - target) or (near_dust(have - target) and not near_dust(have - expected))
         never = not filled and (near(have - expected) or (near_dust(have - expected) and not near_dust(have - target)))
         if filled:                                                       # it filled
-            del l['pending']
+            del l['pending']; self.resolve(f'pending-unknown|{key}', f"{l['symbol']} {pd_['kind']}: filled (position)")
             if pd_['kind'] == 'close':
                 self._apply_close(l, pd_['qty'], pd_['px'], pd_['why'])
             else:
@@ -4554,6 +4562,9 @@ class Engine:
             if fin or l['qty'] <= 0: self._finish(key, fin or pd_['why'])
             else: self._replace_stop(l)
             return True
+        if quarantine:
+            if age > 300: self._quarantine_alert(f'pending-unknown|{key}', l['symbol'], l['side'], l['sleeve'], pd_['kind'], pd_.get('cid'), age)
+            return None
         if never and age > 20:                                           # it never filled
             del l['pending']; log.info(f"{l['symbol']} [{l['sleeve']}] unconfirmed {pd_['kind']} did not fill - will retry"); return True
         if age > 300:
@@ -5629,15 +5640,22 @@ class Engine:
         if var or 'retry' in ps: kw['retry'] = False
         return fn(*a, **kw)
 
-    def _stops_seen(self, sym, tags, push=False):
+    def _stops_seen(self, sym, tags, push=False, short=None):
         """Positive evidence from ANY successful open-order read of `sym` (verifier, reconcile, T05b recovery): every lot
         whose recorded stop is listed is confirmed now (miss state cleared, its stop-missing incident closed).
         push=True (the T05b recovery read): when every lot's stop there is listed, the routine verification of the coin
-        moves a full period on - the same symbol is not read twice in one pass."""
+        moves a full period on - the same symbol is not read twice in one pass.
+        short (LANE3-F2): lot keys whose recorded stop IS listed but whose detailed row does not protect the lot (wrong
+        side / type / trigger, or not enough quantity) - listed is not confirmed: those lots are never refreshed here.
+        short=None (a tag-only read: reconcile, T05b recovery) cannot judge coverage, so it never overrides the detailed
+        verifier's last verdict: a lot flagged stop_short stays unconfirmed until a detailed read or a new stop clears it."""
         now = self.clock(); self._stopv_last[sym] = now
         for k, l in self.state['lots'].items():
             if l['symbol'] != sym or not l.get('stop_id') or l['stop_id'] not in tags: continue
+            if (k in short) if short is not None else l.get('stop_short'): continue
+            l.pop('stop_short', None)
             l['stop_confirmed_t'] = now
+            self.resolve(f'stop-short|{k}', f"{sym} {l['side']} [{l['sleeve']}]: protective stop {l['stop_id']} covers the lot")
             if l.get('stop_miss') or l.get('stop_miss_why'):
                 l['stop_miss'] = 0; l.pop('stop_miss_t', None); l.pop('stop_miss_why', None); l.pop('stop_foreign', None)
             self.resolve(f'stop-missing|{k}', f"{sym} {l['side']} [{l['sleeve']}]: protective stop {l['stop_id']} seen on Binance")
@@ -5676,7 +5694,13 @@ class Engine:
         """Entry / add block text while a lot on this coin has a recorded stop the verifier did not find on Binance; the
         text follows the most severe lot state: owner_check > restoring > checking. None = not blocked."""
         whys = {l.get('stop_miss_why') or 'checking' for l in self.state['lots'].values() if l['symbol'] == sym and l.get('stop_miss')}
-        return next((STOP_MISSING_BLOCKS[w] for w in STOP_MISS_ORDER if w in whys), None)
+        return next((STOP_MISSING_BLOCKS[w] for w in STOP_MISS_ORDER if w in whys), None) or self.stop_unconfirmed_block(sym)
+
+    def stop_unconfirmed_block(self, sym):
+        """LANE3-F2 r2 (Codex #361): entry / add block while a lot on this coin has a stop that Binance lists but does not
+        prove covers it (stop_short: short or unknown coverage). Repair, reconciliation and exits never consult it."""
+        held = sorted(k for k, l in self.state['lots'].items() if l['symbol'] == sym and l.get('stop_short'))
+        return f'stop coverage on {sym} not confirmed ({held[0]}) - no new risk until it is' if held else None
 
     def stop_missing_on(self, sym):
         return self.stop_missing_block(sym) is not None
@@ -5768,7 +5792,10 @@ class Engine:
         self.health.setdefault('confirmed', {}).setdefault('stops', {})[sym] = now_utc().isoformat(timespec='seconds')
         self.resolve(f'open-orders|{sym}', f'open orders {sym} readable again')
         tags = {r['tag'] for r in rows}
-        self._stops_seen(sym, tags)
+        short, unknown = self._stops_short(sym, rows, strict)   # LANE3-F2: listed but not proven -> never confirmed
+        # r2 (Codex #361): a tag-only listing proves nothing about coverage - pass None so the persisted stop_short latch
+        # decides; only a detailed (strict) read or a confirmed replacement may clear it
+        self._stops_seen(sym, tags, short={**short, **unknown} if strict else None)
         now, changed, recheck = self.clock(), False, False
         owned = self._owned_stop_tags(sym)        # lot stops AND AUD-03b provisional stops: never an extra, never adopted
         orph = {t for s_, t in self.state.get('orphans') or [] if s_ == sym}   # queued for cancellation: never adopted (the
@@ -5784,6 +5811,12 @@ class Engine:
             if l['symbol'] != sym or l.get('pending') or k not in self.state['lots']: continue
             if not l.get('stop_id'):                              # no recorded stop: adopt a matching bot stop if one exists
                 if self._adopt_stop(k, l, extras): changed = True
+                continue
+            if k in short:                                        # LANE3-F2: listed, but it does not protect this lot
+                if self._stop_short_found(k, l, short[k]): changed = True
+                continue
+            if k in unknown:                                      # LANE3-F2 r1: listed, protection not provable
+                if self._stop_unknown_found(k, l, unknown[k]): changed = True
                 continue
             if l['stop_id'] in tags: continue                     # confirmed above
             if l.get('stop_dirty') and l.get('stop_miss_why') != 'owner_check': continue   # being replaced by manage already
@@ -5869,6 +5902,74 @@ class Engine:
         if ps == side: return True
         return ps == 'BOTH' and bool(row.get('reduce_only') or row.get('close_position'))
 
+    def _stops_short(self, sym, rows, strict=True):
+        """LANE3-F2: ({lot key: reason} short, {lot key: reason} unknown) for every lot on `sym` whose recorded stop id IS
+        listed in `rows` but whose row does not PROVE that it protects that lot. An id alone is not protection: the row
+        must be a stop order (STOP_TYPES) that CLOSES the lot's side (_protects; a supplied positionSide is checked on its
+        own too), trigger at the lot's recorded stop (within half a tick), and hold enough quantity for the lot - a
+        closePosition row covers the whole side; one row recorded by several lots is a shared ledger (its quantity is
+        counted once, never per lot).
+        short   = a supplied detail is wrong (the stop is re-placed, stop-first).
+        unknown = a detailed row (strict read) lacks a detail the proof needs (type, side, trigger, quantity - the REST
+                  parser maps a malformed number to None): never confirmed, alerted, nothing re-placed on it alone.
+        strict=False (the tag-only listing of an older client): ids only, judged as before. Pending lots are skipped."""
+        by_tag = {r['tag']: r for r in rows}
+        r_ = self.rules.get(sym) or dict(step=1e-9, tick=1e-9)
+        left, out, unknown = {}, {}, {}
+        if not strict: return out, unknown
+        lots = sorted(((k, l) for k, l in self.state['lots'].items()
+                       if l['symbol'] == sym and not l.get('pending') and l.get('stop_id') in by_tag), key=lambda kl: kl[0])
+        for k, l in lots:
+            row = by_tag[l['stop_id']]
+            typ, ps = row.get('type'), str(row.get('position_side') or '').upper()
+            if typ is not None and str(typ).upper() not in STOP_TYPES:
+                out[k] = f'is a {typ} order, not a stop'; continue
+            if ps and ps not in (l['side'], 'BOTH'):            # a supplied positionSide is judged on its own
+                out[k] = f"belongs to the {ps} side, not {l['side']}"; continue
+            if row.get('side') is not None:
+                close = 'SELL' if l['side'] == 'LONG' else 'BUY'
+                if str(row['side']).upper() != close or (ps and not self._protects(row, l['side'])):
+                    out[k] = f"does not close the {l['side']} side ({row.get('side')} / {row.get('position_side')})"; continue
+                # r3 (Codex #361 P2): the right closing direction with NO positionSide is unknown hedge identity, not a
+                # contradiction - judged 'unknown' below (latch + new-risk block), never a dirty repair that churns stops
+            sp = row.get('stop_price')
+            if sp is not None and l.get('stop') is not None and abs(float(sp) - float(l['stop'])) > r_['tick'] / 2 + 1e-12:
+                out[k] = f"triggers at {sp}, the lot's stop is {l['stop']}"; continue
+            cp, q = row.get('close_position') is True, row.get('qty')
+            missing = [n for n, v in (('type', typ), ('side', row.get('side')), ('trigger', sp)) if v is None]
+            if not ps: missing.append('positionSide')
+            if q is None and not cp: missing.append('quantity')
+            if missing:
+                unknown[k] = 'its listing lacks ' + ', '.join(missing); continue
+            if cp: continue
+            have = left.get(row['tag'], float(q))
+            if have < l['qty'] - r_['step'] / 2:
+                out[k] = f"covers {have:g} of the lot's {l['qty']:g}"; continue
+            left[row['tag']] = have - l['qty']
+        return out, unknown
+
+    def _stop_unknown_found(self, k, l, why):
+        """LANE3-F2 (Codex #361 r1): the recorded stop is listed but its row lacks a detail needed to prove protection.
+        Unknown stays unknown: never confirmed (tag-only reads cannot confirm it either), one keyed alert; nothing is
+        re-placed on missing data alone (a persistently malformed listing would otherwise churn stops every pass)."""
+        first = l.get('stop_short') != why
+        l['stop_confirmed_t'] = None; l['stop_short'] = why
+        self.err(f"{l['symbol']} {l['side']} [{l['sleeve']}]: protective stop {l['stop_id']} is listed but {why} - not "
+                 'counted as protection until a complete listing proves it', key=f'stop-short|{k}')
+        return first
+
+    def _stop_short_found(self, k, l, why):
+        """LANE3-F2: the lot's recorded stop is listed but does not protect it. Fail closed: never 'protected'; the lot is
+        marked stop_dirty, so manage re-places its stop the normal way (new full stop FIRST, then the old one cancelled -
+        never zero stops), and entries / adds on the coin wait (stop_dirty blocks them). Returns True when state changed."""
+        first = not l.get('stop_dirty') or l.get('stop_short') != why
+        l['stop_dirty'] = True; l['stop_confirmed_t'] = None; l['stop_short'] = why
+        self.stopv_stats['short'] = self.stopv_stats.get('short', 0) + 1
+        self.err(f"{l['symbol']} {l['side']} [{l['sleeve']}]: protective stop {l['stop_id']} is on Binance but {why} - "
+                 'not counted as protection; a correct stop is placed first, then the old one is cancelled',
+                 key=f'stop-short|{k}')
+        return first
+
     def _adopt_stop(self, k, l, extras):
         """A bot stop nothing owns, on this lot's side, with this lot's quantity and stop price, IS this lot's stop (e.g.
         a placement whose answer was lost): record it instead of placing a second one."""
@@ -5878,6 +5979,7 @@ class Engine:
             if abs(x['qty'] - l['qty']) <= r['step'] / 2 and abs(x['stop_price'] - l['stop']) <= r['tick'] / 2:
                 extras.remove(x)
                 l['stop_id'], l['stop_dirty'], l['stop_miss'], l['stop_confirmed_t'] = x['tag'], False, 0, self.clock()
+                l.pop('stop_short', None)
                 l.pop('stop_miss_t', None); l.pop('stop_miss_why', None); l.pop('stop_foreign', None)
                 self.stopv_stats['adopted'] += 1
                 log.warning(f"{l['symbol']} {l['side']} [{l['sleeve']}] adopted the matching bot stop {x['tag']} found on Binance")
@@ -6026,6 +6128,8 @@ class Engine:
         if Sg.get('ENTRIES_PAUSED'): return 'entries paused'
         if self.exchange_state().get('state') == 'outage': return OUTAGE_ADD     # T05b final: an add is new exposure
         if lot.get('stop_dirty'): return 'stop not confirmed yet'
+        if (lot['symbol'], lot['side']) in self._unconfirmed_claims():   # LANE3-F1-entry: an entry there may still execute
+            return 'an unconfirmed entry on this coin/side is not resolved yet'
         blk = self.stop_missing_block(lot['symbol'])               # AUD-04: a stop on this coin is missing on Binance
         if blk: return blk
         if lot.get('manual'): return 'manual trade (no adds)'
@@ -6110,7 +6214,9 @@ class Engine:
         resting = {}                       # maker entry orders still working: their fills are not in a lot yet
         for r_ in st.get('resting_entries', {}).values():
             resting[(r_['symbol'], r_['side'])] = resting.get((r_['symbol'], r_['side']), 0.0) + r_['qty']
-        for k_, q_ in self._unconfirmed_claims().items(): resting[k_] = resting.get(k_, 0.0) + q_   # AUD-03b: not untracked
+        for u_ in (st.get('unconfirmed_entries') or {}).values():     # AUD-03b: not untracked - except (LANE3-F1-entry r2)
+            if u_.get('unknown_origin'): continue                         # a quarantined id with a position it cannot claim
+            k_ = (u_['symbol'], u_['side']); resting[k_] = resting.get(k_, 0.0) + u_['qty']
         for (sym, side), have in live.items():
             if (sym, side) not in groups and have > 0:
                 # one whole step of a position with no lot is real (e.g. 0.001 BTC = a tradable ~$120 orphan): the same sub-step
@@ -7517,6 +7623,21 @@ class Engine:
         cid = str(r.get('client_id') or '')
         return r['tag'] in owned or bool(cid and (f'c:{cid}' in owned or f'ac:{cid}' in owned))
 
+    def _entry_quarantine_alert(self, uk, u, state, age, extra=0.0):
+        """LANE3-F1-entry: one keyed alert (and one push) for an unconfirmed entry held as unresolved."""
+        key = f'entry-unknown|{uk}'
+        what = 'not found on Binance' if state == 'notfound' else f'order record {state} on Binance'
+        if (self.health.get('incidents', {}).get(key) or {}).get('open'):
+            more = f' - a position of {extra:g} of unknown origin is NOT adopted (reported as untracked)' if extra > 0 else ''
+            self.err(f"ENTRY {u['symbol']} {u['side']} {u.get('cid')}: still {what}{more}", key=key); return
+        pos = (f'a position of {extra:g} of unknown origin is on Binance (NOT adopted as this entry; reported as untracked, '
+               'its provisional stop kept)') if extra > 0 else 'no position has appeared'
+        msg = (f"ENTRY {u['symbol']} {u['side']}: unconfirmed entry (client id {u.get('cid')}) {what} for {int(age // 60)} min "
+               f'and {pos} - held as unresolved: no second entry on this coin/side while it could still '
+               'execute. Check the order history on Binance')
+        self.err(msg, key=key)
+        self.notify(f'⚠️ {msg}.')
+
     def _unconfirmed_claims(self):
         out = {}
         for u in (self.state.get('unconfirmed_entries') or {}).values():
@@ -7636,7 +7757,7 @@ class Engine:
             fr = self._order_result(sym, u.get('cid'), u['qty'])
             if fr['state'] == 'final':                                     # 1. the order's final record decides
                 got = fr['qty']
-                ue.pop(uk, None)
+                ue.pop(uk, None); self.resolve(f'entry-unknown|{uk}', f'ENTRY {sym} {side}: order record found')
                 if got > 0:
                     px = fr['px'] or plan['px']
                     log.info(f"ENTRY {sym} {side} unconfirmed -> confirmed from its order record: {got} @ {px}")
@@ -7656,15 +7777,32 @@ class Engine:
             extra = self._rd(min(u['qty'], max(0.0, live.get((sym, side), 0.0) - lots_q - rest_q - add_q)), r['step'])
             u['seen_qty'] = extra                                          # AUD-04: size this entry owns NOW (stop verifier)
             self._prov_set(uk, u, extra)                                   # 2. protect exactly what is unresolved
-            if extra > 0:
+            known = bool(u.get('cid')) and fr['state'] != 'nosource'
+            if extra > 0 and known:                                        # 3b'. LANE3-F1-entry r2 (Codex #366 ruling)
+                # a KNOWN client id whose record is not final: a position on this coin/side is NOT proof that it is this
+                # order's fill (a manual / foreign position can match by coin, side and time) - never adopted on a timer or an
+                # aggregate match. The entry stays quarantined until its final record; after 5 min the unidentified size is
+                # reported UNTRACKED (reconcile: alert + no new risk on that coin/side) while its provisional stop stays
+                if age > UNCONF_ADOPT_S:
+                    if not u.get('unknown_origin'): u['unknown_origin'] = True; self.save_state()
+                    self._entry_quarantine_alert(uk, u, fr['state'], age, extra=extra)
+            elif extra > 0:
                 if age > UNCONF_ADOPT_S:                                   # 3b. no record in 5 min: adopt the position
-                    ue.pop(uk, None)
+                    ue.pop(uk, None); self.resolve(f'entry-unknown|{uk}', f'ENTRY {sym} {side}: adopted from the position')
                     px = (self.marks or {}).get(sym) or plan['px']
                     self.err(f"ENTRY {sym} {side} could not be confirmed from its order record ({fr['state']}) - adopted from "
                              f"the position ({extra} @ mark {px})")
                     self._create_lot(plan, extra, px, adopt_stop=u.get('prov'))
                     self._px_unmeasured(self.state['lots'].get(self._last_lot_key))   # FILL-PNL-01: adopted at the mark
                     self.save_state()
+            elif known:                                                    # 3a'. LANE3-F1-entry (Codex #360 ruling 1)
+                if u.pop('unknown_origin', None): self.save_state()        # the unidentified size is gone again
+                # a KNOWN client id that Binance does not show (not found, a record that is not final, or unreadable) and no
+                # position yet is NOT proof that it never executed: the intent stays owned (it keeps blocking a second entry
+                # on this coin/side and its provisional protection follows any late fill), and after 5 min the owner is
+                # alerted - never forgotten on a timer or on two negatives. A crash before the send stays here too (fail closed)
+                if age > UNCONF_ADOPT_S:
+                    self._entry_quarantine_alert(uk, u, fr['state'], age)
             elif age > (UNCONF_DROP_S if fr['state'] in ('notfound', 'nosource') else UNCONF_ADOPT_S):   # 3a. never executed
                 ue.pop(uk, None)
                 if u.get('prov'): self._cancel_or_park(sym, u['prov'])
@@ -7727,6 +7865,18 @@ class Engine:
         if isinstance(exc, dict) and isinstance(exc.get('ids'), dict): out |= set(exc['ids'])
         out.discard(None)
         return out
+
+    def _quarantine_alert(self, key, sym, side, sleeve, kind, cid, age, what='not found on Binance'):
+        """LANE3-F1: an order whose answer was lost and whose outcome Binance does not prove (not found, a record that is not
+        final or cannot be read, no position change) is kept as unresolved - never released for a retry on a timer or on
+        absence alone. One keyed alert (and one push) for the owner."""
+        if (self.health.get('incidents', {}).get(key) or {}).get('open'):
+            self.err(f'{sym} {side} [{sleeve}] {kind} {cid}: still {what}', key=key); return
+        msg = (f'{sym} {side} [{sleeve}]: unconfirmed {kind} (client id {cid}) {what} for {int(age // 60)} min and '
+               'its outcome is not proven - held as unresolved: nothing is re-sent while it could still execute. Check '
+               'the order history on Binance')
+        self.err(msg, key=key)
+        self.notify(f'⚠️ {msg}.')
 
     def _create_lot(self, plan, qty, fill, maker_qty=0.0, adopt_stop=None, cost_ref=None):
         """Record a filled entry as a lot and protect it with its exchange stop (recorded BEFORE the stop is sent)."""
