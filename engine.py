@@ -8473,12 +8473,20 @@ class Engine:
           lots, measured_wait (outstanding cost evidence), the closed-trade history and cohort rows, the FACTORY-CAND-02
           durable pending-cost index (kept after history eviction) and its Integration acknowledgements, and the
           trade-audit excursion cache when it is loaded (display only, read from trade_audit.jsonl).
-        Keys of other stores (pending/resting entries, grids, orphans, unconfirmed entries) are not trade ids."""
+        Keys of other stores (pending/resting entries, grids, orphans, unconfirmed entries) are not trade ids.
+        F5 x CAPS/F1 integration: an ownership record that outlives its lot and names it in its 'lot' field (trim_owned,
+        tp_quarantine - and any other OWNERSHIP_FAMILIES record that carries one) still answers to that CLOSED id: its fence
+        (trim_orphan_block / tp_quarantine_block) and the trim sweep key on 'lot not in lots', so a reissued id would release
+        the fence and drop the record."""
         st = self.state
         out = set()
         for name in ('lots', 'measured_wait', CANDIDATE_PENDING_KEY, CEA.ACK_KEY):
             v = st.get(name)
             if isinstance(v, dict): out |= {k for k in v if isinstance(k, str)}
+        for name in OWNERSHIP_FAMILIES:
+            v = st.get(name)
+            if isinstance(v, dict):
+                out |= {o.get('lot') for o in v.values() if isinstance(o, dict) and isinstance(o.get('lot'), str)}
         out |= {h.get('id') for h in list(getattr(self, 'history', None) or []) + list(getattr(self, 'cohort_rows', None) or ())
                 if isinstance(h, dict)}
         exc = vars(self).get('_tb_exc')
