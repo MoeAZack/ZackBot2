@@ -35,6 +35,8 @@ with open(os.path.join(ROOT, 'contracts', 'lane3_f5', 'pin_amendment.v1.json'), 
     LANE3_F5_AMEND = json.load(_fh)                       # LANE3-F5 one-function pin amendment (ACCEPTED, integration PR)
 with open(os.path.join(ROOT, 'contracts', 'lane3_f6', 'pin_amendment.v1.json'), encoding='utf-8') as _fh:
     F6_AMEND = json.load(_fh)                             # LANE3-F6 one-function pin amendment (ACCEPTED, integration PR)
+with open(os.path.join(ROOT, 'contracts', 'btc4h_gate_01', 'pin_amendment.v1.json'), encoding='utf-8') as _fh:
+    BTC4H_AMEND = json.load(_fh)                          # BTC4H-GATE-01 one-function pin amendment (ACCEPTED, #374)
 CLASSES = {'MUST-MATCH', 'MEASURED-DIFF', 'NOT-COMPARABLE'}
 
 
@@ -148,6 +150,10 @@ def test_every_pinned_function_source_matches(c):
         pins[cite] = ch['to']
     assert set(F6_AMEND['amended']) == {'feasibility.py:round_step'}
     for cite, ch in F6_AMEND['amended'].items():          # signed JSON stays byte-identical; 'from' == the signed pin
+        assert pins[cite] == ch['from'], cite
+        pins[cite] = ch['to']
+    assert set(BTC4H_AMEND['amended']) == {'engine.py:Engine.entry_block'}
+    for cite, ch in BTC4H_AMEND['amended'].items():       # signed JSON stays byte-identical; 'from' == the signed pin
         assert pins[cite] == ch['from'], cite
         pins[cite] = ch['to']
     for cite, sha in pins.items():

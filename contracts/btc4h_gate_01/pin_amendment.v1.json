@@ -1,7 +1,7 @@
 {
  "amendment": "BTC4H-GATE-01 one-function pin amendment proposal: engine.py:Engine.entry_block",
  "version": 1,
- "status": "PROPOSED - NOT AUTHORIZED. Needs a Codex pin ruling; Integration re-issues contracts/factory_f01_impl_01/cohort_manifest.v1.json after it. Until then f01_canary preflight C9 and the pin tests fail closed (expected).",
+ "status": "ACCEPTED - code ACCEPTED by Codex at #374 head 4b1aeb49 (1 Dec 2026, pin authorized). Applied to contracts/factory_f01_impl_01/cohort_manifest.v1.json by the BTC4H pin integration on top of the accepted LANE3 F5+F6 chain; the signed parity contract stays byte-identical (the amendment is chained by the tests, as CAND-EVICT-ACK-01 and LANE3-F5/F6). Explicit Integration approval pending",
  "rule": "sha256 of ast.get_source_segment (LF), as the contracts' pin rule",
  "amended": {
   "engine.py:Engine.entry_block": {
@@ -17,5 +17,5 @@
   "engine.py:Engine.entry_block": "one block added after the existing 'when' regime check: if the slot has side_gate, refuse an unknown gate value, refuse when Engine.btc4h_gate_now() raises (fail closed), and refuse a LONG when the last closed BTC 4h close is not above its 4h EMA200 / a SHORT when not below. Slots without side_gate (every F01/F02 card) take no new branch: behaviour unchanged."
  },
  "unchanged": "every other pinned function; strategies.py bytes (the gate lives in the new module btc_gate.py)",
- "signed_files_untouched": "the signed parity contract and the cohort manifest are byte-identical in this PR"
+ "signed_files_untouched": "the signed parity contract is byte-identical; only cohort_manifest.v1.json pins_expected entry_block changes (plus its _amended_btc4h_gate_01 note)"
 }
