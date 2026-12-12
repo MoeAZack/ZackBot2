@@ -1,5 +1,6 @@
 """T04d: faster CI. The parallel slices must be an exact partition of verify.FULL_PLAN, the merge must reject every
-deviation, required checks must never be skipped or reused, and push-only docs reuse must be fail-closed."""
+deviation, required checks must never be skipped, "verify full" is never reused, and docs-only reuse (push fast, and the
+heavy steps of the always-running PR "verify fast", CI-QUOTA-01) must be fail-closed."""
 import hashlib, io, json, os, re, subprocess, sys
 import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -285,12 +286,13 @@ def test_required_jobs_are_never_conditionally_skipped():
     assert re.search(r'\n    if: always\(\)\n', full) and 'needs: full-part' in full   # a failed/cancelled slice FAILS it
     assert full.count('\n    if:') == 1
     assert 'verify full' not in re.search(r'^    name: (.+)$', part, re.M).group(1)   # a skippable job never carries the name
-    for wf in (WF, WQ):
-        code = '\n'.join(l for l in wf.splitlines() if not l.lstrip().startswith('#'))
-        assert 'reuse' not in code and 'verify_ci.py reused' not in code and 'verify_ci.py plan' not in code
+    code = '\n'.join(l for l in WF.splitlines() if not l.lstrip().startswith('#'))
+    assert 'reuse' not in code and 'verify_ci.py reused' not in code and 'verify_ci.py plan' not in code   # full: never
+    code = '\n'.join(l for l in WQ.splitlines() if not l.lstrip().startswith('#'))
+    assert 'verify_ci.py reused' not in code and 'verify_ci.py plan ' not in code      # PR fast never uses the push rule
     assert 'python verify.py fast --out verify_out' in fast and 'python verify_ci.py merge --parts parts --out verify_out' in full
     assert 'part: [tests, replay2, replay1-ui]' in part and set(C.PARTS) == {'tests', 'replay2', 'replay1-ui'} and 'fail-fast: false' in part
-    assert 'permissions:\n  contents: read\n\n' in WF and 'permissions:\n  contents: read\n\n' in WQ
+    assert 'permissions:\n  contents: read\n\n' in WF and 'permissions:\n  contents: read\n  actions: read\n\n' in WQ
     assert 'write' not in WF and 'write' not in WQ
 
 
@@ -397,6 +399,220 @@ def test_plan_writes_the_decision(monkeypatch, tmp_path):
     monkeypatch.setattr(C, 'decide', lambda *a, **k: dict(reuse=True, why='x'))
     assert C.main(['plan', '--before', A, '--head', B]) == 0
     assert out.read_text().splitlines() == ['reuse=true']
+
+
+# ---------------------------------------------------------------- CI-QUOTA-01: PR "verify fast" docs-only reuse (fail-closed)
+def _wq_steps():
+    return WQ.split('\n  fast:\n')[1].split('    steps:\n')[1].split('\n      - ')
+
+
+def test_pr_fast_job_always_runs_and_reuse_is_step_level_only():
+    """The required job keeps its name and has no job-level `if`; exactly one of the two gate steps runs (complementary
+    conditions on the same plan output); the plan runs after the base fetch and before both; summary upload is kept."""
+    assert _jobs(WQ) == ['verify fast'] and '\n    if:' not in WQ.split('\n  fast:\n')[1]
+    st = _wq_steps()
+    idx = lambda pred: [i for i, x in enumerate(st) if pred(x)]
+    plan, = idx(lambda x: x.startswith('id: plan'))
+    reused, = idx(lambda x: 'verify_ci.py pr-reused' in x)
+    full, = idx(lambda x: 'python verify.py fast --out verify_out' in x)
+    fetch, = idx(lambda x: 'git fetch --no-tags --depth=1 origin "$ZB_GOLDEN_BASE"' in x)
+    assert fetch < plan < reused < full
+    assert 'run: python verify_ci.py pr-plan --base "$ZB_GOLDEN_BASE" --head "$GITHUB_SHA"' in st[plan] and '\n        if:' not in st[plan]
+    assert "if: steps.plan.outputs.reuse == 'true'" in st[reused] and '--base "$ZB_GOLDEN_BASE" --head "$GITHUB_SHA" --out verify_out' in st[reused]
+    assert "if: steps.plan.outputs.reuse != 'true'" in st[full] and st[full].startswith('name: verify fast\n')
+    assert sum('steps.plan.outputs.reuse' in x for x in st) == 2
+    assert 'if: always()' in st[-1] and 'upload-artifact' in st[-1]
+    assert 'ZB_GOLDEN_BASE: ${{ github.event.pull_request.base.sha }}' in WQ and 'fetch-depth' not in WQ   # shallow kept
+
+
+def _pr_repo(tmp_path):
+    """A master commit B and GitHub-style merge commits (first parent = B) for each PR shape: {case: (base, merge)}."""
+    d = str(tmp_path)
+    def g(*a, inp=None):
+        return subprocess.run(['git', '-C', d] + list(a), capture_output=True, text=True, check=True, input=inp,
+                              encoding='utf-8').stdout.strip()
+    g('init', '-q', '-b', 'master'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't')
+    g('config', 'core.autocrlf', 'false')   # Windows-safe: no symlink rights, no POSIX exec bits, no reserved filename chars
+    def w(rel, txt, mode=None):
+        p = os.path.join(d, *rel.split('/')); os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'w', encoding='utf-8', newline='\n').write(txt)
+    w('engine.py', 'x=1\n'); w('README.md', 'r\n'); w('docs/s.md', 'a\n'); w('docs/t.md', 't\n')
+    g('add', '-A'); g('commit', '-qm', 'base'); base = g('rev-parse', 'HEAD')
+    out = {}
+    def pr(case, edit, staged=lambda: None):
+        g('checkout', '-q', '-b', case, base); edit(); g('add', '-A'); staged()
+        g('commit', '-qm', case, '--allow-empty')
+        g('checkout', '-q', '--detach', base)
+        g('merge', '-q', '--no-ff', '--no-edit', case)                     # what refs/pull/N/merge is: base first
+        out[case] = (base, g('rev-parse', 'HEAD'))
+        g('checkout', '-q', 'master')
+    def entry(mode, rel, data=None):
+        """Special git modes are built in the INDEX (never checked out), so the fixture runs the same on Windows."""
+        sha = base if data is None else g('hash-object', '-w', '--stdin', inp=data)
+        g('update-index', '--add', '--cacheinfo', f'{mode},{sha},{rel}')
+    pr('docs', lambda: w('docs/s.md', 'b\n'))
+    pr('docs_new', lambda: w('docs/ci/notes.md', 'n\n'))
+    pr('docs_delete', lambda: os.remove(os.path.join(d, 'docs', 't.md')))
+    pr('docs_unicode', lambda: w('docs/\u00fcber notes \u00e9t\u00e9.md', 'u\n'))
+    pr('code', lambda: (w('docs/s.md', 'b\n'), w('engine.py', 'x=2\n')))
+    pr('py_under_docs', lambda: w('docs/helper.py', 'import os\n'))
+    pr('py_renamed_into_docs', lambda: g('mv', 'engine.py', 'docs/engine.md'))
+    pr('renamed_out_of_docs', lambda: g('mv', 'docs/s.md', 'notes.md'))
+    pr('readme', lambda: w('README.md', 'changed\n'))
+    pr('symlink', lambda: None, staged=lambda: entry('120000', 'docs/link.md', '../engine.py'))
+    pr('executable', lambda: None, staged=lambda: entry('100755', 'docs/run.md', '#!/bin/sh\n'))
+    pr('gitlink', lambda: None, staged=lambda: entry('160000', 'docs/sub'))
+    pr('empty', lambda: None)
+    g('checkout', '-q', '-b', 'linear', base); w('docs/s.md', 'z\n'); g('commit', '-qam', 'linear')
+    out['not_a_merge'] = (base, g('rev-parse', 'HEAD')); g('checkout', '-q', 'master')
+    # master moved (docs/t.md) after the PR branched (docs/s.md): the PR head is the SECOND parent and also differs from
+    # the merge only in docs - claiming it as the base must still be refused (only the first parent is the base)
+    g('checkout', '-q', '-b', 'pr2', base); w('docs/s.md', 'p\n'); g('commit', '-qam', 'pr2'); pr2 = g('rev-parse', 'HEAD')
+    g('checkout', '-q', 'master'); w('docs/t.md', 'm\n'); g('commit', '-qam', 'master docs'); m2 = g('rev-parse', 'HEAD')
+    g('checkout', '-q', '--detach', m2); g('merge', '-q', '--no-ff', '--no-edit', 'pr2')
+    out['two_sided'] = (m2, g('rev-parse', 'HEAD')); out['two_sided_pr_head'] = (pr2, out['two_sided'][1])
+    g('checkout', '-q', 'master')
+    return out
+
+
+@pytest.fixture
+def pr_repo(monkeypatch, tmp_path):
+    real_run = V.run
+    monkeypatch.setattr(V, 'run', lambda cmd, timeout, env=None, cwd=None: real_run(cmd, timeout, env=env, cwd=str(tmp_path)))
+    return _pr_repo(tmp_path)
+
+
+def _pr(cases, case, lookup=lambda sha: dict(run_id=1, url='u'), event='pull_request', base=None, head=None, checked_out=None):
+    b, h = cases[case]
+    b = b if base is None else base
+    h = h if head is None else head
+    return C.decide_pr(event, b, h, lookup=lookup, checked_out=h if checked_out is None else checked_out)
+
+
+def test_pr_reuse_only_for_plain_documents_under_docs(pr_repo):
+    for case in ('docs', 'docs_new', 'docs_delete', 'docs_unicode'):
+        d = _pr(pr_repo, case)
+        assert d['reuse'] is True and d['reused_from'] == pr_repo[case][0] and d['prior']['run_id'] == 1, (case, d)
+    for case, why in (('code', 'code or config'), ('py_under_docs', 'code or config'), ('py_renamed_into_docs', 'code or config'),
+                      ('renamed_out_of_docs', 'code or config'), ('readme', 'code or config'), ('empty', 'empty change'),
+                      ('symlink', 'symlink'), ('executable', 'executable'), ('gitlink', 'submodule'),
+                      ('not_a_merge', 'not a merge commit')):
+        d = _pr(pr_repo, case)
+        assert d['reuse'] is False and why in d['why'], (case, d)
+
+
+def test_pr_reuse_requires_the_exact_base_the_checkout_and_a_passing_push_run(pr_repo):
+    base, merge = pr_repo['docs']
+    other_merge = pr_repo['docs_new'][1]
+    side = pr_repo['not_a_merge'][1]
+    seen = []
+    assert _pr(pr_repo, 'docs', lookup=lambda s: seen.append(s))['reuse'] is False and seen == [base]   # no push run on base
+    assert 'no successful push run' in _pr(pr_repo, 'docs', lookup=lambda s: None)['why']
+    for ev in ('push', 'pull_request_target', 'workflow_dispatch', ''):
+        assert _pr(pr_repo, 'docs', event=ev)['reuse'] is False, ev
+    assert _pr(pr_repo, 'docs', base=side)['reuse'] is False                        # first parent is not the claimed base
+    assert _pr(pr_repo, 'docs', checked_out=other_merge)['reuse'] is False          # tested tree is another commit
+    for bad in ('', C.ZERO, 'c' * 40, base[:12], base.upper()):
+        assert _pr(pr_repo, 'docs', base=bad)['reuse'] is False, bad
+        assert _pr(pr_repo, 'docs', head=bad, checked_out=bad)['reuse'] is False, bad
+    assert _pr(pr_repo, 'two_sided')['reuse'] is True                              # real base (first parent): fine
+    d = _pr(pr_repo, 'two_sided_pr_head')                                           # second parent claimed as base
+    assert d['reuse'] is False and 'not a merge commit on top of base' in d['why']
+    # second parent (the PR head) as "base": the merge commit's first parent is master, so it is refused
+    assert C.decide_pr('pull_request', C.commit_parents(merge)[1], merge, lookup=lambda s: dict(run_id=1),
+                       checked_out=merge)['reuse'] is False
+
+
+def test_pr_reuse_git_errors_are_no(pr_repo, monkeypatch):
+    base, merge = pr_repo['docs']
+    monkeypatch.setattr(V, 'run', lambda cmd, timeout, env=None, cwd=None: (128, 'fatal: bad object', 0.0))
+    d = C.decide_pr('pull_request', base, merge, lookup=lambda s: dict(run_id=1), checked_out=merge)
+    assert d['reuse'] is False
+    assert C.commit_parents(merge) is None and C.tree_diff(base, merge) is None
+    monkeypatch.setattr(V, 'run', lambda cmd, timeout, env=None, cwd=None: (0, ':100644 100644 abc def M\0', 0.0))
+    assert C.tree_diff(base, merge) is None                                         # truncated -z output
+
+
+def test_pr_reuse_api_error_runs_the_full_gate(pr_repo):
+    """A failing runs API (network, auth, rate limit) answers None, so the full gate runs."""
+    base, merge = pr_repo['docs']
+    look = lambda sha: C.prior_push_success(sha, repo='o/r', token='tok', opener=_opener([], boom=True))
+    assert C.decide_pr('pull_request', base, merge, lookup=look, checked_out=merge)['reuse'] is False
+
+
+def test_pr_plan_writes_the_decision_and_fails_closed(monkeypatch, tmp_path):
+    out = tmp_path / 'gh_out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(out)); monkeypatch.setenv('GITHUB_EVENT_NAME', 'pull_request')
+    monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: dict(reuse=True, why='x'))
+    assert C.main(['pr-plan', '--base', A, '--head', B]) == 0
+    def boom(*a, **k): raise RuntimeError('unexpected')
+    monkeypatch.setattr(C, 'decide_pr', boom)
+    assert C.main(['pr-plan', '--base', A, '--head', B]) == 0
+    assert out.read_text(encoding='utf-8').splitlines() == ['reuse=true', 'reuse=false']
+
+
+def test_pr_reused_rechecks_and_labels_every_skipped_step(monkeypatch, tmp_path):
+    monkeypatch.setattr(V, 'git_info', lambda: dict(commit=B))
+    monkeypatch.setattr(V, 'dependency_versions', lambda: {})
+    monkeypatch.setenv('GITHUB_EVENT_NAME', 'pull_request')
+    yes = dict(reuse=True, why='docs', reused_from=A, prior=dict(run_id=5, url='https://run/5'), files=['docs/s.md'])
+    got, ran = [], []
+    def fake_pytest(rep, name, args, timeout):
+        ran.append((name, tuple(args))); rep.step(name, True)
+    monkeypatch.setattr(V, 'pytest_step', fake_pytest)
+    monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: got.append(a) or yes)
+    assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'y')]) == 0
+    assert ran == [('tests (PR-base dependent, always run)', C.PR_BASE_TESTS)]          # base-dependent tests really run
+    assert got == [('pull_request', A, B)]
+    s = json.load(open(tmp_path / 'y' / 'latest_fast.json', encoding='utf-8'))
+    assert s['level'] == 'fast' and s['reuse']['reused_from'] == A
+    skipped = {x['name']: x for x in s['steps'] if x['status'] == 'skipped'}
+    assert set(skipped) == {'tests (fast set: -m "not slow")', 'installer preflight'}
+    assert all(x['detail'].startswith('REUSED') and A[:12] in x['detail'] and 'push run 5' in x['detail'] for x in skipped.values())
+    assert any(x['name'].startswith('static:') and x['status'] == 'passed' for x in s['steps'])
+    monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: dict(reuse=False, why='code or config changed'))
+    assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'n')]) == 1
+    def fail_pytest(rep, name, args, timeout): rep.step(name, False, why='1 failed')
+    monkeypatch.setattr(V, 'pytest_step', fail_pytest)                                # a failing base test fails the reuse
+    monkeypatch.setattr(C, 'decide_pr', lambda *a, **k: yes)
+    assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'f')]) == 1
+    def boom(*a, **k): raise RuntimeError('unexpected')
+    monkeypatch.setattr(C, 'decide_pr', boom)
+    assert C.main(['pr-reused', '--base', A, '--head', B, '--out', str(tmp_path / 'e')]) == 1
+
+
+def test_pr_reuse_always_runs_every_test_that_reads_the_pr_base():
+    """Codex review of a2a7a50: push uses event.before + full history, PR uses base.sha + shallow checkout, so a passed push
+    run does not cover tests that read ZB_GOLDEN_BASE. Every such test file must be in PR_BASE_TESTS (and exist)."""
+    readers = set()
+    for dp, dn, fn in os.walk(os.path.join(ROOT, 'tests')):
+        for f in fn:
+            if f.endswith('.py') and f != 'test_ci.py':
+                p = os.path.join(dp, f)
+                if 'ZB_GOLDEN_BASE' in open(p, encoding='utf-8').read():
+                    readers.add(os.path.relpath(p, ROOT).replace(os.sep, '/'))
+    assert readers and readers <= set(C.PR_BASE_TESTS), readers - set(C.PR_BASE_TESTS)
+    assert all(os.path.isfile(os.path.join(ROOT, *t.split('/'))) for t in C.PR_BASE_TESTS)
+
+
+def test_pr_reuse_scope_stays_docs_only():
+    """Root documents are read by executed tests (tests/test_installer.py hashes README.md), so *.md outside docs/ never
+    qualifies; the rule is the same docs_only as the push reuse."""
+    assert 'README.md' in open(os.path.join(ROOT, 'tests', 'test_installer.py'), encoding='utf-8').read()
+    for bad in (['README.md'], ['CLAUDE.md'], ['ROADMAP.md'], ['research_evidence/x.md'], ['tests/golden/notes.md']):
+        assert not C.docs_only(bad), bad
+    assert C.DOCS_PREFIXES == ('docs/',)
+
+
+def test_codeql_advanced_setup_is_only_a_proposal():
+    """Default CodeQL setup and an advanced codeql workflow cannot coexist; switching is an owner settings change, so the
+    advanced workflow ships only as an inert document (never under .github/workflows, never a .yml there)."""
+    wfdir = os.path.join(ROOT, '.github', 'workflows')
+    assert not [f for f in os.listdir(wfdir) if 'codeql' in f.lower()]
+    prop = os.path.join(ROOT, 'docs', 'ci', 'codeql-advanced-proposal.yml.txt')
+    txt = open(prop, encoding='utf-8').read()
+    assert txt.startswith('# CI-QUOTA-01 PROPOSAL ONLY - NOT AN ACTIVE WORKFLOW')
+    assert "- '**/*.py'" in txt and "- '.github/workflows/**'" in txt and 'schedule:' in txt and 'branches: [master]' in txt
 
 
 def test_nothing_executed_reads_docs():

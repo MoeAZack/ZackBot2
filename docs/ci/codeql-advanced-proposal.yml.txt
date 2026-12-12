@@ -1,0 +1,67 @@
+# CI-QUOTA-01 PROPOSAL ONLY - NOT AN ACTIVE WORKFLOW (it lives under docs, with a .txt suffix, so GitHub never runs it).
+#
+# Why: CodeQL "default setup" (state: configured, languages: actions + python, suite: default, schedule: weekly) scans on
+# every push to master AND every pull_request push - ~183 Actions minutes in November. Default setup has no setting to
+# restrict which PR events trigger it.
+#
+# To adopt (owner only - this is a repository settings change):
+#   1. Settings -> Advanced Security (older UI: "Code security and analysis") -> Code scanning -> CodeQL analysis ->
+#      "..." menu -> "Switch to advanced" (or Disable CodeQL). Disabling default setup is required first: GitHub rejects
+#      advanced-setup uploads while default setup is enabled.
+#   2. Copy this file to .github/workflows/codeql.yml in a normal PR (one ticket, reviewed by Codex). Pin each `uses:`
+#      to a full commit SHA, as the other workflows do, before merging.
+#   3. If code scanning is a required status check or ruleset ("Require code scanning results"), keep it pointing at
+#      the "CodeQL" tool: results still arrive on master pushes and on PRs that touch Python or workflows. A PR that is
+#      filtered out by `paths` reports no CodeQL result, so do NOT make the per-language analyze job a required check.
+#
+# Trade-offs vs default setup:
+#   + PRs that touch only docs, data, research evidence or other non-code files no longer spend CodeQL minutes.
+#   + Weekly schedule still catches new queries/CVE rules against unchanged code.
+#   - You own the workflow file (action version bumps, language list) instead of GitHub.
+#   - A PR that changes only non-.py code read by Python (e.g. .ps1, .html, .json config) is not scanned on the PR; it is
+#     scanned on the master push after merge and weekly. CodeQL only analyzes actions + python here anyway.
+#   - Do not add `cancel-in-progress` on master pushes if you want every master commit scanned (set below for PRs only).
+name: codeql
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    paths:
+      - '**/*.py'
+      - '**/*.pyw'
+      - '.github/workflows/**'
+      - '.github/actions/**'
+  schedule:
+    - cron: '17 3 * * 1'          # weekly, Monday 03:17 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: github/codeql-action/init@v4            # pin to a full SHA before adopting
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4         # pin to a full SHA before adopting
+        with:
+          category: /language:${{ matrix.language }}
